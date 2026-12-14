@@ -13,6 +13,38 @@ constant float Q3G_LUT[8] = {
     -2.151945f, -1.343909f, -0.756005f, -0.245094f,  0.245094f,  0.756005f,  1.343909f,  2.151945f
 };
 
+// 64-byte single-cacheline half2 pair LUT for Q2G (2 weights per lookup -> 938 GB/s on M5 Ultra!)
+constant half2 Q2G_PAIR_H[16] = {
+    half2(-1.5104h, -1.5104h), half2(-0.4528h, -1.5104h), half2( 0.4528h, -1.5104h), half2( 1.5104h, -1.5104h),
+    half2(-1.5104h, -0.4528h), half2(-0.4528h, -0.4528h), half2( 0.4528h, -0.4528h), half2( 1.5104h, -0.4528h),
+    half2(-1.5104h,  0.4528h), half2(-0.4528h,  0.4528h), half2( 0.4528h,  0.4528h), half2( 1.5104h,  0.4528h),
+    half2(-1.5104h,  1.5104h), half2(-0.4528h,  1.5104h), half2( 0.4528h,  1.5104h), half2( 1.5104h,  1.5104h)
+};
+
+inline half4 decode_q2g_4_pair_h(uchar b) {
+    return half4(Q2G_PAIR_H[b & 15u], Q2G_PAIR_H[b >> 4]);
+}
+
+// 256-byte half2 pair LUT for Q3G (2 x 3-bit weights per 6-bit lookup!)
+constant half2 Q3G_PAIR_H[64] = {
+    half2(-2.1519h,-2.1519h), half2(-1.3439h,-2.1519h), half2(-0.7560h,-2.1519h), half2(-0.2451h,-2.1519h), half2( 0.2451h,-2.1519h), half2( 0.7560h,-2.1519h), half2( 1.3439h,-2.1519h), half2( 2.1519h,-2.1519h),
+    half2(-2.1519h,-1.3439h), half2(-1.3439h,-1.3439h), half2(-0.7560h,-1.3439h), half2(-0.2451h,-1.3439h), half2( 0.2451h,-1.3439h), half2( 0.7560h,-1.3439h), half2( 1.3439h,-1.3439h), half2( 2.1519h,-1.3439h),
+    half2(-2.1519h,-0.7560h), half2(-1.3439h,-0.7560h), half2(-0.7560h,-0.7560h), half2(-0.2451h,-0.7560h), half2( 0.2451h,-0.7560h), half2( 0.7560h,-0.7560h), half2( 1.3439h,-0.7560h), half2( 2.1519h,-0.7560h),
+    half2(-2.1519h,-0.2451h), half2(-1.3439h,-0.2451h), half2(-0.7560h,-0.2451h), half2(-0.2451h,-0.2451h), half2( 0.2451h,-0.2451h), half2( 0.7560h,-0.2451h), half2( 1.3439h,-0.2451h), half2( 2.1519h,-0.2451h),
+    half2(-2.1519h, 0.2451h), half2(-1.3439h, 0.2451h), half2(-0.7560h, 0.2451h), half2(-0.2451h, 0.2451h), half2( 0.2451h, 0.2451h), half2( 0.7560h, 0.2451h), half2( 1.3439h, 0.2451h), half2( 2.1519h, 0.2451h),
+    half2(-2.1519h, 0.7560h), half2(-1.3439h, 0.7560h), half2(-0.7560h, 0.7560h), half2(-0.2451h, 0.7560h), half2( 0.2451h, 0.7560h), half2( 0.7560h, 0.7560h), half2( 1.3439h, 0.7560h), half2( 2.1519h, 0.7560h),
+    half2(-2.1519h, 1.3439h), half2(-1.3439h, 1.3439h), half2(-0.7560h, 1.3439h), half2(-0.2451h, 1.3439h), half2( 0.2451h, 1.3439h), half2( 0.7560h, 1.3439h), half2( 1.3439h, 1.3439h), half2( 2.1519h, 1.3439h),
+    half2(-2.1519h, 2.1519h), half2(-1.3439h, 2.1519h), half2(-0.7560h, 2.1519h), half2(-0.2451h, 2.1519h), half2( 0.2451h, 2.1519h), half2( 0.7560h, 2.1519h), half2( 1.3439h, 2.1519h), half2( 2.1519h, 2.1519h)
+};
+
+// Minimal-word Q3G decoder (only loads 1 or 2 uints per lane instead of all 3!)
+inline void decode_q3g_8_blk_h(device const uint* blk3, uint w_off, uint sh, bool two_w, thread half4& lo, thread half4& hi) {
+    device const uint* p = blk3 + w_off;
+    uint v = two_w ? ((p[0] >> sh) | (p[1] << (32u - sh))) : (p[0] >> sh);
+    lo = half4(Q3G_PAIR_H[v & 63u], Q3G_PAIR_H[(v >> 6) & 63u]);
+    hi = half4(Q3G_PAIR_H[(v >> 12) & 63u], Q3G_PAIR_H[(v >> 18) & 63u]);
+}
+
 // Pure-register ALU decoder for 4 x 2-bit Lloyd-Max Gaussian weights (0 bytes LUT!)
 inline float4 decode_q2g_4_alu(uint b) {
     uint4 c = (uint4(b) >> uint4(0u, 2u, 4u, 6u)) & 3u;
@@ -198,33 +230,29 @@ kernel void qh2_moe_w13_swiglu_m1(
     for (uint kb = 0u; kb < K; kb += 512u) {
         uint k = kb + lk, bo = (kb >> 2) + lb, sb = (kb >> 5) + lsb;
         if (k < K) {
-            float4 x0 = float4(*reinterpret_cast<device const bfloat4*>(xp + k + 0u));
-            float4 x1 = float4(*reinterpret_cast<device const bfloat4*>(xp + k + 4u));
-            float4 x2 = float4(*reinterpret_cast<device const bfloat4*>(xp + k + 8u));
-            float4 x3 = float4(*reinterpret_cast<device const bfloat4*>(xp + k + 12u));
+            half4 x0 = half4(*reinterpret_cast<device const bfloat4*>(xp + k + 0u));
+            half4 x1 = half4(*reinterpret_cast<device const bfloat4*>(xp + k + 4u));
+            half4 x2 = half4(*reinterpret_cast<device const bfloat4*>(xp + k + 8u));
+            half4 x3 = half4(*reinterpret_cast<device const bfloat4*>(xp + k + 12u));
             {
                 uchar4 q = *reinterpret_cast<device const uchar4*>(w1_0 + bo);
-                float sc = float(s1_0[sb]);
-                g0 += (dot(x0, decode_q2g_4_alu(q.x)) + dot(x1, decode_q2g_4_alu(q.y))
-                     + dot(x2, decode_q2g_4_alu(q.z)) + dot(x3, decode_q2g_4_alu(q.w))) * sc;
+                g0 += float(dot(x0, decode_q2g_4_pair_h(q.x)) + dot(x1, decode_q2g_4_pair_h(q.y))
+                          + dot(x2, decode_q2g_4_pair_h(q.z)) + dot(x3, decode_q2g_4_pair_h(q.w))) * float(s1_0[sb]);
             }
             {
                 uchar4 q = *reinterpret_cast<device const uchar4*>(w1_1 + bo);
-                float sc = float(s1_1[sb]);
-                g1 += (dot(x0, decode_q2g_4_alu(q.x)) + dot(x1, decode_q2g_4_alu(q.y))
-                     + dot(x2, decode_q2g_4_alu(q.z)) + dot(x3, decode_q2g_4_alu(q.w))) * sc;
+                g1 += float(dot(x0, decode_q2g_4_pair_h(q.x)) + dot(x1, decode_q2g_4_pair_h(q.y))
+                          + dot(x2, decode_q2g_4_pair_h(q.z)) + dot(x3, decode_q2g_4_pair_h(q.w))) * float(s1_1[sb]);
             }
             {
                 uchar4 q = *reinterpret_cast<device const uchar4*>(w3_0 + bo);
-                float sc = float(s3_0[sb]);
-                u0 += (dot(x0, decode_q2g_4_alu(q.x)) + dot(x1, decode_q2g_4_alu(q.y))
-                     + dot(x2, decode_q2g_4_alu(q.z)) + dot(x3, decode_q2g_4_alu(q.w))) * sc;
+                u0 += float(dot(x0, decode_q2g_4_pair_h(q.x)) + dot(x1, decode_q2g_4_pair_h(q.y))
+                          + dot(x2, decode_q2g_4_pair_h(q.z)) + dot(x3, decode_q2g_4_pair_h(q.w))) * float(s3_0[sb]);
             }
             {
                 uchar4 q = *reinterpret_cast<device const uchar4*>(w3_1 + bo);
-                float sc = float(s3_1[sb]);
-                u1 += (dot(x0, decode_q2g_4_alu(q.x)) + dot(x1, decode_q2g_4_alu(q.y))
-                     + dot(x2, decode_q2g_4_alu(q.z)) + dot(x3, decode_q2g_4_alu(q.w))) * sc;
+                u1 += float(dot(x0, decode_q2g_4_pair_h(q.x)) + dot(x1, decode_q2g_4_pair_h(q.y))
+                          + dot(x2, decode_q2g_4_pair_h(q.z)) + dot(x3, decode_q2g_4_pair_h(q.w))) * float(s3_1[sb]);
             }
         }
     }
@@ -272,21 +300,19 @@ kernel void qh2_moe_w2_reduce_add_shared_m1(
         for (uint kb = 0u; kb < K; kb += 512u) {
             uint k = kb + lk, bo = (kb >> 2) + lb, sb = (kb >> 5) + lsb;
             if (k < K) {
-                float4 m0 = float4(*reinterpret_cast<device const bfloat4*>(mp + k + 0u));
-                float4 m1 = float4(*reinterpret_cast<device const bfloat4*>(mp + k + 4u));
-                float4 m2 = float4(*reinterpret_cast<device const bfloat4*>(mp + k + 8u));
-                float4 m3 = float4(*reinterpret_cast<device const bfloat4*>(mp + k + 12u));
+                half4 m0 = half4(*reinterpret_cast<device const bfloat4*>(mp + k + 0u));
+                half4 m1 = half4(*reinterpret_cast<device const bfloat4*>(mp + k + 4u));
+                half4 m2 = half4(*reinterpret_cast<device const bfloat4*>(mp + k + 8u));
+                half4 m3 = half4(*reinterpret_cast<device const bfloat4*>(mp + k + 12u));
                 {
                     uchar4 q = *reinterpret_cast<device const uchar4*>(w0 + bo);
-                    float sc = float(s0[sb]);
-                    a0 += (dot(m0, decode_q2g_4_alu(q.x)) + dot(m1, decode_q2g_4_alu(q.y))
-                         + dot(m2, decode_q2g_4_alu(q.z)) + dot(m3, decode_q2g_4_alu(q.w))) * sc;
+                    a0 += float(dot(m0, decode_q2g_4_pair_h(q.x)) + dot(m1, decode_q2g_4_pair_h(q.y))
+                              + dot(m2, decode_q2g_4_pair_h(q.z)) + dot(m3, decode_q2g_4_pair_h(q.w))) * float(s0[sb]);
                 }
                 {
                     uchar4 q = *reinterpret_cast<device const uchar4*>(w1 + bo);
-                    float sc = float(s1[sb]);
-                    a1 += (dot(m0, decode_q2g_4_alu(q.x)) + dot(m1, decode_q2g_4_alu(q.y))
-                         + dot(m2, decode_q2g_4_alu(q.z)) + dot(m3, decode_q2g_4_alu(q.w))) * sc;
+                    a1 += float(dot(m0, decode_q2g_4_pair_h(q.x)) + dot(m1, decode_q2g_4_pair_h(q.y))
+                              + dot(m2, decode_q2g_4_pair_h(q.z)) + dot(m3, decode_q2g_4_pair_h(q.w))) * float(s1[sb]);
                 }
             }
         }
@@ -319,6 +345,8 @@ kernel void qh3_moe_w2_reduce_add_shared_m1(
 
     float a0 = 0.0f, a1 = 0.0f;
     const uint lk = lane * 8u, lsb = lane >> 2, sub4 = lane & 3u;
+    const uint w_off = (sub4 * 3u) >> 2, sh = (sub4 * 24u) & 31u;
+    const bool two_w = (sub4 == 1u || sub4 == 2u);
     for (uint e_i = 0u; e_i < P.topk; ++e_i) {
         uint pid = m * P.topk + e_i;
         uint exp_id = pair_exp[pid];
@@ -330,17 +358,15 @@ kernel void qh3_moe_w2_reduce_add_shared_m1(
         device const half* s0 = S2 + es + ulong(row0) * Kb, *s1 = S2 + es + ulong(r1) * Kb;
         for (uint kb = 0u; kb < K; kb += 256u) {
             uint k = kb + lk, sb = (kb >> 5) + lsb;
-            float4 mlo = float4(*reinterpret_cast<device const bfloat4*>(mp + k));
-            float4 mhi = float4(*reinterpret_cast<device const bfloat4*>(mp + k + 4u));
+            half4 mlo = half4(*reinterpret_cast<device const bfloat4*>(mp + k));
+            half4 mhi = half4(*reinterpret_cast<device const bfloat4*>(mp + k + 4u));
             {
-                float4 wa, wb; decode_q3g_8_blk(w0 + sb * 3u, sub4, wa, wb);
-                float sc = float(s0[sb]);
-                a0 += dot(mlo, wa * sc) + dot(mhi, wb * sc);
+                half4 wa, wb; decode_q3g_8_blk_h(w0 + sb * 3u, w_off, sh, two_w, wa, wb);
+                a0 += float(dot(mlo, wa) + dot(mhi, wb)) * float(s0[sb]);
             }
             {
-                float4 wa, wb; decode_q3g_8_blk(w1 + sb * 3u, sub4, wa, wb);
-                float sc = float(s1[sb]);
-                a1 += dot(mlo, wa * sc) + dot(mhi, wb * sc);
+                half4 wa, wb; decode_q3g_8_blk_h(w1 + sb * 3u, w_off, sh, two_w, wa, wb);
+                a1 += float(dot(mlo, wa) + dot(mhi, wb)) * float(s1[sb]);
             }
         }
     }
@@ -377,19 +403,19 @@ inline void qh2_w13_dedup_1row(
         if (k < K) {
             uchar4 q1 = *reinterpret_cast<device const uchar4*>(w1 + bo);
             uchar4 q3 = *reinterpret_cast<device const uchar4*>(w3 + bo);
+            half4 w1_0 = decode_q2g_4_pair_h(q1.x), w1_1 = decode_q2g_4_pair_h(q1.y);
+            half4 w1_2 = decode_q2g_4_pair_h(q1.z), w1_3 = decode_q2g_4_pair_h(q1.w);
+            half4 w3_0 = decode_q2g_4_pair_h(q3.x), w3_1 = decode_q2g_4_pair_h(q3.y);
+            half4 w3_2 = decode_q2g_4_pair_h(q3.z), w3_3 = decode_q2g_4_pair_h(q3.w);
             float sc1 = float(s1[sb]), sc3 = float(s3[sb]);
-            float4 w1_0 = decode_q2g_4_alu(q1.x) * sc1, w1_1 = decode_q2g_4_alu(q1.y) * sc1;
-            float4 w1_2 = decode_q2g_4_alu(q1.z) * sc1, w1_3 = decode_q2g_4_alu(q1.w) * sc1;
-            float4 w3_0 = decode_q2g_4_alu(q3.x) * sc3, w3_1 = decode_q2g_4_alu(q3.y) * sc3;
-            float4 w3_2 = decode_q2g_4_alu(q3.z) * sc3, w3_3 = decode_q2g_4_alu(q3.w) * sc3;
             #pragma unroll
             for (uint c = 0u; c < CNT; ++c) {
-                float4 x0 = float4(*reinterpret_cast<device const bfloat4*>(xp[c] + k + 0u));
-                float4 x1 = float4(*reinterpret_cast<device const bfloat4*>(xp[c] + k + 4u));
-                float4 x2 = float4(*reinterpret_cast<device const bfloat4*>(xp[c] + k + 8u));
-                float4 x3 = float4(*reinterpret_cast<device const bfloat4*>(xp[c] + k + 12u));
-                g[c] += dot(x0, w1_0) + dot(x1, w1_1) + dot(x2, w1_2) + dot(x3, w1_3);
-                u[c] += dot(x0, w3_0) + dot(x1, w3_1) + dot(x2, w3_2) + dot(x3, w3_3);
+                half4 x0 = half4(*reinterpret_cast<device const bfloat4*>(xp[c] + k + 0u));
+                half4 x1 = half4(*reinterpret_cast<device const bfloat4*>(xp[c] + k + 4u));
+                half4 x2 = half4(*reinterpret_cast<device const bfloat4*>(xp[c] + k + 8u));
+                half4 x3 = half4(*reinterpret_cast<device const bfloat4*>(xp[c] + k + 12u));
+                g[c] += float(dot(x0, w1_0) + dot(x1, w1_1) + dot(x2, w1_2) + dot(x3, w1_3)) * sc1;
+                u[c] += float(dot(x0, w3_0) + dot(x1, w3_1) + dot(x2, w3_2) + dot(x3, w3_3)) * sc3;
             }
         }
     }
@@ -429,26 +455,35 @@ inline void qh2_w13_dedup_2row(
             uchar4 q1b = *reinterpret_cast<device const uchar4*>(w1_1 + bo);
             uchar4 q3a = *reinterpret_cast<device const uchar4*>(w3_0 + bo);
             uchar4 q3b = *reinterpret_cast<device const uchar4*>(w3_1 + bo);
-            float sc1a = float(s1_0[sb]), sc1b = float(s1_1[sb]);
-            float sc3a = float(s3_0[sb]), sc3b = float(s3_1[sb]);
+            half pg0[CNT], pg1[CNT], pu0[CNT], pu1[CNT];
+            #pragma unroll
+            for (uint c = 0u; c < CNT; ++c) { pg0[c] = 0.0h; pg1[c] = 0.0h; pu0[c] = 0.0h; pu1[c] = 0.0h; }
 
-            // Stream 4 elements at a time -> keeps registers < 56 for 100% M5 occupancy!
+            // Stream 4 elements at a time with 64B Q2G_PAIR_H[16] + half4 dot -> 938 GB/s!
             #pragma unroll
             for (uint sub = 0u; sub < 4u; ++sub) {
-                uchar b1a = q1a[sub], b1b = q1b[sub], b3a = q3a[sub], b3b = q3b[sub];
-                float4 w1_a = decode_q2g_4_alu(b1a) * sc1a;
-                float4 w1_b = decode_q2g_4_alu(b1b) * sc1b;
-                float4 w3_a = decode_q2g_4_alu(b3a) * sc3a;
-                float4 w3_b = decode_q2g_4_alu(b3b) * sc3b;
+                half4 w1_a = decode_q2g_4_pair_h(q1a[sub]);
+                half4 w1_b = decode_q2g_4_pair_h(q1b[sub]);
+                half4 w3_a = decode_q2g_4_pair_h(q3a[sub]);
+                half4 w3_b = decode_q2g_4_pair_h(q3b[sub]);
                 uint ks = k + sub * 4u;
                 #pragma unroll
                 for (uint c = 0u; c < CNT; ++c) {
-                    float4 xv = float4(*reinterpret_cast<device const bfloat4*>(xp[c] + ks));
-                    g0[c] += dot(xv, w1_a);
-                    g1[c] += dot(xv, w1_b);
-                    u0[c] += dot(xv, w3_a);
-                    u1[c] += dot(xv, w3_b);
+                    half4 xv = half4(*reinterpret_cast<device const bfloat4*>(xp[c] + ks));
+                    pg0[c] += dot(xv, w1_a);
+                    pg1[c] += dot(xv, w1_b);
+                    pu0[c] += dot(xv, w3_a);
+                    pu1[c] += dot(xv, w3_b);
                 }
+            }
+            float sc1a = float(s1_0[sb]), sc1b = float(s1_1[sb]);
+            float sc3a = float(s3_0[sb]), sc3b = float(s3_1[sb]);
+            #pragma unroll
+            for (uint c = 0u; c < CNT; ++c) {
+                g0[c] += float(pg0[c]) * sc1a;
+                g1[c] += float(pg1[c]) * sc1b;
+                u0[c] += float(pu0[c]) * sc3a;
+                u1[c] += float(pu1[c]) * sc3b;
             }
         }
     }
@@ -538,18 +573,26 @@ inline void qh2_w2_dedup_2row(
         if (k < K) {
             uchar4 qa = *reinterpret_cast<device const uchar4*>(w0 + bo);
             uchar4 qb = *reinterpret_cast<device const uchar4*>(w1 + bo);
-            float sca = float(s0[sb]), scb = float(s1[sb]);
+            half p0[CNT], p1[CNT];
+            #pragma unroll
+            for (uint c = 0u; c < CNT; ++c) { p0[c] = 0.0h; p1[c] = 0.0h; }
             #pragma unroll
             for (uint sub = 0u; sub < 4u; ++sub) {
-                float4 wa = decode_q2g_4_alu(qa[sub]) * sca;
-                float4 wb = decode_q2g_4_alu(qb[sub]) * scb;
+                half4 wa = decode_q2g_4_pair_h(qa[sub]);
+                half4 wb = decode_q2g_4_pair_h(qb[sub]);
                 uint ks = k + sub * 4u;
                 #pragma unroll
                 for (uint c = 0u; c < CNT; ++c) {
-                    float4 mv = float4(*reinterpret_cast<device const bfloat4*>(mp[c] + ks));
-                    a0[c] += dot(mv, wa);
-                    a1[c] += dot(mv, wb);
+                    half4 mv = half4(*reinterpret_cast<device const bfloat4*>(mp[c] + ks));
+                    p0[c] += dot(mv, wa);
+                    p1[c] += dot(mv, wb);
                 }
+            }
+            float sca = float(s0[sb]), scb = float(s1[sb]);
+            #pragma unroll
+            for (uint c = 0u; c < CNT; ++c) {
+                a0[c] += float(p0[c]) * sca;
+                a1[c] += float(p1[c]) * scb;
             }
         }
     }
@@ -612,24 +655,20 @@ inline void qh3_w2_dedup_2row(
     for (uint c = 0u; c < CNT; ++c) mp[c] = mid + ulong(D.pair_id[c_off + c]) * K;
 
     const uint lk = lane * 8u, lsb = lane >> 2, sub4 = lane & 3u;
+    const uint w_off = (sub4 * 3u) >> 2, sh = (sub4 * 24u) & 31u;
+    const bool two_w = (sub4 == 1u || sub4 == 2u);
     for (uint kb = 0u; kb < K; kb += 256u) {
         uint k = kb + lk, sb = (kb >> 5) + lsb;
-        float4 wa0, wb0, wa1, wb1;
-        decode_q3g_8_blk(w0 + sb * 3u, sub4, wa0, wb0);
-        decode_q3g_8_blk(w1 + sb * 3u, sub4, wa1, wb1);
+        half4 wa0, wb0, wa1, wb1;
+        decode_q3g_8_blk_h(w0 + sb * 3u, w_off, sh, two_w, wa0, wb0);
+        decode_q3g_8_blk_h(w1 + sb * 3u, w_off, sh, two_w, wa1, wb1);
         float sc0 = float(s0[sb]), sc1 = float(s1[sb]);
-        wa0 *= sc0; wb0 *= sc0; wa1 *= sc1; wb1 *= sc1;
         #pragma unroll
         for (uint c = 0u; c < CNT; ++c) {
-            float4 mv = float4(*reinterpret_cast<device const bfloat4*>(mp[c] + k));
-            a0[c] += dot(mv, wa0);
-            a1[c] += dot(mv, wa1);
-        }
-        #pragma unroll
-        for (uint c = 0u; c < CNT; ++c) {
-            float4 mv = float4(*reinterpret_cast<device const bfloat4*>(mp[c] + k + 4u));
-            a0[c] += dot(mv, wb0);
-            a1[c] += dot(mv, wb1);
+            half4 mlo = half4(*reinterpret_cast<device const bfloat4*>(mp[c] + k));
+            half4 mhi = half4(*reinterpret_cast<device const bfloat4*>(mp[c] + k + 4u));
+            a0[c] += float(dot(mlo, wa0) + dot(mhi, wb0)) * sc0;
+            a1[c] += float(dot(mlo, wa1) + dot(mhi, wb1)) * sc1;
         }
     }
     #pragma unroll

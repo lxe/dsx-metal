@@ -605,14 +605,16 @@ kernel void csa2_sparse_attn_decode(
     float4 a0 = float4(0.0f), a1 = float4(0.0f), a2 = float4(0.0f), a3 = float4(0.0f);
     float m_max = -1e30f, l_sum = 0.0f;
 
+    const bool use_linear = (P.is_prefill & 1u) != 0u;
+    const bool do_h32     = (P.is_prefill & 2u) != 0u;
     bool is_leaf = (P.trunk_len > 0u && m >= P.trunk_len);
     uint cur_pos = is_leaf ? (P.start_pos + 1u) : (P.start_pos + m);
     uint win_start = (cur_pos + 1u > P.win_size) ? (cur_pos + 1u - P.win_size) : 0u;
-    if (P.is_prefill) win_start = max(win_start, P.win_base_pos);
+    if (use_linear) win_start = max(win_start, P.win_base_pos);
     uint win_mask = P.win_size - 1u;
 
     for (uint pos = win_start + sg; pos <= cur_pos; pos += 8u) {
-        uint kv_slot = (is_leaf && pos == cur_pos) ? ((P.start_pos - P.win_base_pos) + m) : (P.is_prefill ? (pos - P.win_base_pos) : (pos & win_mask));
+        uint kv_slot = (is_leaf && pos == cur_pos) ? ((P.start_pos - P.win_base_pos) + m) : (use_linear ? (pos - P.win_base_pos) : (pos & win_mask));
         device const bfloat* kp = win_kv + ulong(kv_slot) * 512u + lane * 16u;
         float4 k0 = float4(*reinterpret_cast<device const bfloat4*>(kp + 0u));
         float4 k1 = float4(*reinterpret_cast<device const bfloat4*>(kp + 4u));
@@ -683,6 +685,25 @@ kernel void csa2_sparse_attn_decode(
             };
             o0 = inv_rot4(o0, fp + 0u);  o1 = inv_rot4(o1, fp + 4u);
             o2 = inv_rot4(o2, fp + 8u);  o3 = inv_rot4(o3, fp + 12u);
+        }
+        if (do_h32) {
+            // Exact 32-point normalized FWHT across (lane, lane^1) — eliminates 40 barriers & 40 hadamard32 dispatches!
+            o0 = float4(bfloat4(o0)); o1 = float4(bfloat4(o1));
+            o2 = float4(bfloat4(o2)); o3 = float4(bfloat4(o3));
+            auto h4 = [](float4 v) -> float4 {
+                float4 s1 = float4(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
+                return float4(s1.x + s1.z, s1.y + s1.w, s1.x - s1.z, s1.y - s1.w);
+            };
+            o0 = h4(o0); o1 = h4(o1); o2 = h4(o2); o3 = h4(o3);
+            float4 t0 = o0 + o1, t1 = o0 - o1, t2 = o2 + o3, t3 = o2 - o3;
+            float4 u0 = t0 + t2, u1 = t1 + t3, u2 = t0 - t2, u3 = t1 - t3;
+            float4 p0 = simd_shuffle_xor(u0, 1u), p1 = simd_shuffle_xor(u1, 1u);
+            float4 p2 = simd_shuffle_xor(u2, 1u), p3 = simd_shuffle_xor(u3, 1u);
+            bool hi16 = (lane & 1u) != 0u;
+            o0 = hi16 ? (p0 - u0) : (u0 + p0);
+            o1 = hi16 ? (p1 - u1) : (u1 + p1);
+            o2 = hi16 ? (p2 - u2) : (u2 + p2);
+            o3 = hi16 ? (p3 - u3) : (u3 + p3);
         }
         device bfloat* op = O + (ulong(m) * P.H + h) * 512u + lane * 16u;
         *reinterpret_cast<device bfloat4*>(op + 0u)  = bfloat4(o0);

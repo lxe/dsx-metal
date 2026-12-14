@@ -1713,14 +1713,16 @@ public:
                     }
                 }
 
-                // WAVE 6: CSA2 Attention (inline inverse RoPE!)
+                // WAVE 6: CSA2 Attention (inline inverse RoPE + fused H32 for QH4 wo_a!)
                 sync_stage(last_profile.indexer_ms);
+                const bool csa2_h32 = (L.wo_a.is_qh4 && (cur_M <= 12u || topk_comp == 0u));
                 {
                     bool use_linear_win = (cur_M > 1u);
                     uint32_t win_base = need_win_concat ? old_start : (use_linear_win ? cur_start_pos : 0u);
                     id<MTLBuffer> win_buf = need_win_concat ? b_win_concat : (use_linear_win ? b_kv_norm : C.win_kv);
                     if (cur_M <= 12u || topk_comp == 0u) {
-                        AttnParams AP{cur_M, 64, 512, 128, comp_len, topk_comp, cur_start_pos, uint32_t(use_linear_win),
+                        uint32_t flags = uint32_t(use_linear_win) | (csa2_h32 ? 2u : 0u);
+                        AttnParams AP{cur_M, 64, 512, 128, comp_len, topk_comp, cur_start_pos, flags,
                                       win_base, 1.0f / std::sqrt(512.0f), tree_trunk, shared_alt_comp_pos};
                         mtl.set_pso(enc, PSO_csa2_sparse_attn_decode);
                         mtl.set_buf(enc, b_q, 0, 0); mtl.set_buf(enc, win_buf, 0, 1);
@@ -1759,11 +1761,11 @@ public:
                 }
 
                 sync_stage(last_profile.csa2_ms);
-                if (L.wo_a.is_qh4) {
+                if (L.wo_a.is_qh4 && !csa2_h32) {
                     encode_hadamard32(enc, b_attn_o, b_h32_tmp, cur_M, 32768u);
                     mtl.barrier(enc);
                 }
-                encode_wo_a(enc, L.wo_a.is_qh4 ? b_h32_tmp : b_attn_o, L.wo_a, b_wo_a, cur_M);
+                encode_wo_a(enc, (L.wo_a.is_qh4 && !csa2_h32) ? b_h32_tmp : b_attn_o, L.wo_a, b_wo_a, cur_M);
                 mtl.barrier(enc);
                 if (L.wo_b.is_qh4) {
                     encode_hadamard32(enc, b_wo_a, b_h32_tmp, cur_M, 8192u);
