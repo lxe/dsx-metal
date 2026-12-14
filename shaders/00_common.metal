@@ -19,7 +19,7 @@ struct GroupParams      { uint M, G, R, D; };
 struct NormParams       { uint M, D; float eps; };
 struct HcParams         { uint M, D, hc, sinkhorn_iters; float norm_eps, hc_eps; };
 struct RopeParams       { uint M, H, D, rope_dim, start_pos, inverse, stride_pos, trunk_len; };
-struct MoeGateParams    { uint M, E, K, topk; float route_scale; };
+struct MoeGateParams    { uint M, E, K, topk; float route_scale; float swift_thresh; };
 struct MoeParams        { uint M, N, K, topk, num_pairs; float swiglu_limit; };
 struct MoeHcFusedParams { uint M, D, topk; float eps; };
 struct GatherParams     { uint V_short, K; };

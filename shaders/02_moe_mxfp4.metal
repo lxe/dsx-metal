@@ -127,31 +127,49 @@ kernel void moe_gate_select_topk(
         simdgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (lane == 0u) {
+        bool keep[6];
         float denom = 1e-20f;
-        for (uint k = 0u; k < P.topk; ++k) denom += top_s[k];
+        uint min_rk = (P.swift_thresh >= 0.78f) ? 3u : 4u;
+        for (uint k = 0u; k < P.topk; ++k) {
+            bool k_ok = true;
+            if (P.swift_thresh > 0.0f && P.topk == 6u && k >= min_rk && top_s[k] < P.swift_thresh * top_s[0]) {
+                k_ok = false;
+            }
+            keep[k] = k_ok;
+            if (k_ok) denom += top_s[k];
+        }
         for (uint k = 0u; k < P.topk; ++k) {
             uint pid = m * P.topk + k;
             pair_tok[pid] = m;
-            pair_exp[pid] = top_e[k];
-            pair_w[pid]   = (top_s[k] / denom) * P.route_scale;
+            if (keep[k]) {
+                pair_exp[pid] = top_e[k];
+                pair_w[pid]   = (top_s[k] / denom) * P.route_scale;
+            } else {
+                pair_exp[pid] = 0xFFFFFFFFu;
+                pair_w[pid]   = 0.0f;
+            }
         }
     }
 }
 
-// Fused Top-k + Dedup + Indirect Dispatch Builder (M=2..12, 1 TG = M simdgroups)
+// Fused Top-k + Dedup + Verify-Consensus Singleton-Tail Swift Pruning + Indirect Dispatch (M=2..12)
 kernel void moe_gate_select_and_dedup(
-    device const float* scores  [[buffer(0)]],
-    device const float* bias    [[buffer(1)]],
-    device DedupExp*    dedup   [[buffer(2)]],
-    device uint*        ind_w13 [[buffer(3)]],
-    device uint*        ind_w2  [[buffer(4)]],
-    constant MoeGateParams& P   [[buffer(5)]],
+    device const float* scores      [[buffer(0)]],
+    device const float* bias        [[buffer(1)]],
+    device DedupExp*    dedup       [[buffer(2)]],
+    device uint*        ind_w13     [[buffer(3)]],
+    device uint*        ind_w2      [[buffer(4)]],
+    constant MoeGateParams& P       [[buffer(5)]],
+    device uint*        pair_active [[buffer(6)]],
     uint lane [[thread_index_in_simdgroup]],
     uint m    [[simdgroup_index_in_threadgroup]]
 ) {
     threadgroup float b_all[12 * 384];
     threadgroup uint  tg_exp[72];
-    threadgroup float tg_w[72];
+    threadgroup float tg_s[72];
+    threadgroup float tg_s0[12];
+    threadgroup uint  u_exp[72], u_cnt[72], p_slot[72], p_keep[72], slot_map[72];
+    threadgroup float tok_denom[12];
 
     if (m < P.M) {
         device const float* sc = scores + ulong(m) * P.E;
@@ -181,12 +199,11 @@ kernel void moe_gate_select_and_dedup(
             simdgroup_barrier(mem_flags::mem_threadgroup);
         }
         if (lane == 0u) {
-            float denom = 1e-20f;
-            for (uint k = 0u; k < P.topk; ++k) denom += top_s[k];
+            tg_s0[m] = top_s[0];
             for (uint k = 0u; k < P.topk; ++k) {
                 uint pid = m * P.topk + k;
                 tg_exp[pid] = top_e[k];
-                tg_w[pid]   = (top_s[k] / denom) * P.route_scale;
+                tg_s[pid]   = top_s[k];
             }
         }
     }
@@ -194,7 +211,6 @@ kernel void moe_gate_select_and_dedup(
 
     if (m == 0u && lane == 0u) {
         uint npairs = P.M * P.topk;
-        threadgroup uint u_exp[72], u_cnt[72];
         uint n_uniq = 0u;
         for (uint i = 0u; i < npairs; ++i) {
             uint e = tg_exp[i];
@@ -203,20 +219,54 @@ kernel void moe_gate_select_and_dedup(
             if (slot == n_uniq) {
                 u_exp[slot] = e;
                 u_cnt[slot] = 0u;
-                dedup[slot].exp_id = e;
                 ++n_uniq;
             }
-            uint c = u_cnt[slot];
+            p_slot[i] = slot;
+            u_cnt[slot] += 1u;
+        }
+
+        // Verify-Consensus Singleton-Tail Swift Pruning:
+        // Shared experts (u_cnt >= 2) are ALWAYS kept (0 extra BW!).
+        // Only prune singleton (u_cnt == 1) rank >= 4 tail experts below swift_thresh * s0!
+        uint min_rk = (P.swift_thresh >= 1.02f) ? 2u : ((P.swift_thresh >= 0.78f) ? 3u : 4u);
+        for (uint t = 0u; t < P.M; ++t) tok_denom[t] = 1e-20f;
+        for (uint i = 0u; i < npairs; ++i) {
+            uint t = i / P.topk;
+            uint rk = i - t * P.topk;
+            uint keep = 1u;
+            if (P.swift_thresh > 0.0f && P.topk == 6u && rk >= min_rk && u_cnt[p_slot[i]] == 1u
+                && tg_s[i] < P.swift_thresh * tg_s0[t]) {
+                keep = 0u;
+            }
+            p_keep[i] = keep;
+            pair_active[i] = keep;
+            if (keep != 0u) tok_denom[t] += tg_s[i];
+        }
+
+        // Compact kept unique experts into dedup[0..out_uniq-1]
+        uint out_uniq = 0u;
+        for (uint j = 0u; j < n_uniq; ++j) slot_map[j] = 0xFFFFFFFFu;
+        for (uint i = 0u; i < npairs; ++i) {
+            if (p_keep[i] == 0u) continue;
+            uint s = p_slot[i];
+            uint ds = slot_map[s];
+            if (ds == 0xFFFFFFFFu) {
+                ds = out_uniq++;
+                slot_map[s] = ds;
+                dedup[ds].exp_id = u_exp[s];
+                dedup[ds].count = 0u;
+            }
+            uint c = dedup[ds].count;
             if (c < 12u) {
-                dedup[slot].tok[c]     = i / P.topk;
-                dedup[slot].pair_id[c] = i;
-                dedup[slot].w[c]       = tg_w[i];
-                u_cnt[slot] = c + 1u;
+                uint t = i / P.topk;
+                dedup[ds].tok[c]     = t;
+                dedup[ds].pair_id[c] = i;
+                dedup[ds].w[c]       = (tg_s[i] / tok_denom[t]) * P.route_scale;
+                dedup[ds].count      = c + 1u;
             }
         }
-        for (uint j = 0u; j < n_uniq; ++j) dedup[j].count = u_cnt[j];
-        ind_w13[0] = (2304u + 7u) / 8u; ind_w13[1] = n_uniq; ind_w13[2] = 1u;
-        ind_w2[0]  = (5120u + 7u) / 8u; ind_w2[1]  = n_uniq; ind_w2[2]  = 1u;
+        ind_w13[0] = (2304u + 7u) / 8u; ind_w13[1] = out_uniq; ind_w13[2] = 1u;
+        ind_w2[0]  = (5120u + 7u) / 8u; ind_w2[1]  = out_uniq; ind_w2[2]  = 1u;
     }
 }
 
@@ -241,6 +291,7 @@ kernel void mxfp4_moe_w13_swiglu_m1(
     const uint pid = tg.y;
     if (row0 >= P.N || pid >= P.num_pairs) return;
     const uint exp_id = pair_exp[pid];
+    if (exp_id == 0xFFFFFFFFu) return;
     const uint tok    = pair_tok[pid];
     const float rw    = pair_w[pid];
     const uint K = P.K, Kh = K >> 1, Kb = K >> 5;
@@ -318,6 +369,7 @@ kernel void mxfp4_moe_w2_reduce_add_shared_m1(
     for (uint e_i = 0u; e_i < P.topk; ++e_i) {
         uint pid = m * P.topk + e_i;
         uint exp_id = pair_exp[pid];
+        if (exp_id == 0xFFFFFFFFu) continue;
         ulong ew = ulong(exp_id) * ulong(P.N) * Kh;
         ulong es = ulong(exp_id) * ulong(P.N) * Kb;
         device const bfloat* mp = mid + ulong(pid) * K;
@@ -617,10 +669,15 @@ kernel void moe_reduce_hc_post_rms_pre_norm(
     device float*        out_invrms [[buffer(8)]],
     device bfloat*       out_x      [[buffer(9)]],
     constant MoeHcFusedParams& P    [[buffer(10)]],
+    device const uint*   pair_active [[buffer(11)]],
     uint tid [[thread_index_in_threadgroup]],
     uint m   [[threadgroup_position_in_grid]]
 ) {
     if (m >= P.M) return;
+    uint active_mask = 0u;
+    for (uint k = 0u; k < P.topk; ++k) {
+        if (pair_active[m * P.topk + k] != 0u) active_mask |= (1u << k);
+    }
     const uint D = P.D;
     float pm0 = post_mix[m*4u+0u], pm1 = post_mix[m*4u+1u], pm2 = post_mix[m*4u+2u], pm3 = post_mix[m*4u+3u];
     float np0 = next_pre[m*4u+0u], np1 = next_pre[m*4u+1u], np2 = next_pre[m*4u+2u], np3 = next_pre[m*4u+3u];
@@ -650,7 +707,8 @@ kernel void moe_reduce_hc_post_rms_pre_norm(
         uint d = (it * 256u + tid) * 4u;
         float4 s = float4(*reinterpret_cast<device const bfloat4*>(sh_p + d));
         for (uint k = 0u; k < P.topk; ++k)
-            s += float4(*reinterpret_cast<device const bfloat4*>(pr_b + ulong(k) * D + d));
+            if ((active_mask & (1u << k)) != 0u)
+                s += float4(*reinterpret_cast<device const bfloat4*>(pr_b + ulong(k) * D + d));
         float4 r0 = float4(*reinterpret_cast<device const bfloat4*>(hr0 + d));
         float4 r1 = float4(*reinterpret_cast<device const bfloat4*>(hr1 + d));
         float4 r2 = float4(*reinterpret_cast<device const bfloat4*>(hr2 + d));
@@ -704,6 +762,7 @@ kernel void moe_reduce_hc_post_residual(
     device const float*  comb_mix [[buffer(4)]],
     device bfloat*       out_h    [[buffer(5)]],
     constant MoeHcFusedParams& P  [[buffer(6)]],
+    device const uint*   pair_active [[buffer(7)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
     uint d = gid.x, m = gid.y;
@@ -711,7 +770,8 @@ kernel void moe_reduce_hc_post_residual(
     const uint D = P.D;
     float s = float(shared_y[ulong(m) * D + d]);
     ulong pbase = ulong(m * P.topk) * D + d;
-    for (uint k = 0u; k < P.topk; ++k) s += float(pair_out[pbase + ulong(k) * D]);
+    for (uint k = 0u; k < P.topk; ++k)
+        if (pair_active[m * P.topk + k] != 0u) s += float(pair_out[pbase + ulong(k) * D]);
     ulong hb = ulong(m) * 4u * D + d;
     float r0 = float(residual[hb + 0u * D]);
     float r1 = float(residual[hb + 1u * D]);
