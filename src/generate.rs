@@ -83,13 +83,13 @@ fn find_ngram_draft(history: &[i32], max_draft: usize) -> Vec<i32> {
     if n < 8 || max_draft == 0 {
         return Vec::new();
     }
-    for gram in [8usize, 6, 5] {
+    for gram in [8usize, 6, 5, 4] {
         if n <= gram + 1 {
             continue;
         }
         let needle = &history[n - gram..n];
-        // Search backwards up to 4096 tokens
-        let start_min = n.saturating_sub(4096);
+        // Search backwards up to 8192 tokens
+        let start_min = n.saturating_sub(8192);
         let mut i = n - gram - 1;
         loop {
             if &history[i..i + gram] == needle {
@@ -251,9 +251,13 @@ where
     // Online-calibrated M5 Ultra MoE verify latency curve & DSpark confidence calibration
     let mut ema_fwd = [0.0f64; 13];
     for m in 1..=12 {
-        ema_fwd[m] = 19.0 + 3.2 * ((m - 1) as f64);
+        ema_fwd[m] = if eng.is_quantized {
+            10.5 + 1.45 * ((m - 1) as f64)
+        } else {
+            19.0 + 3.2 * ((m - 1) as f64)
+        };
     }
-    let mut ema_draft_ms: f64 = 2.8;
+    let mut ema_draft_ms: f64 = if eng.is_quantized { 1.6 } else { 2.8 };
     let mut ema_cal_acc = [0.85f32; 11];
     let mut ema_cal_conf = [0.85f32; 11];
 
@@ -292,7 +296,7 @@ where
         let mut drafted_k: usize = 0;
 
         if params.use_ngram && remaining >= 5 {
-            let ng = find_ngram_draft(&history, remaining.min(7));
+            let ng = find_ngram_draft(&history, remaining.min(11));
             if ng.len() >= 4 {
                 // CRITICAL: flush pending MTP KV before skipping draft_mtp so MTP cache stays continuous!
                 if n_new_mh > 0 {
@@ -306,11 +310,12 @@ where
 
         if !is_ngram_draft {
             // Bandwidth-aware DSpark horizon: start at B=5, escalate when acceptance is high!
-            let b_draft: u32 = if ema_acc >= 8.2 && remaining >= 11 {
+            let (t11, t9, t7) = if eng.is_quantized { (7.0f32, 5.2f32, 3.6f32) } else { (8.2f32, 6.4f32, 4.6f32) };
+            let b_draft: u32 = if ema_acc >= t11 && remaining >= 11 {
                 11
-            } else if ema_acc >= 6.4 && remaining >= 9 {
+            } else if ema_acc >= t9 && remaining >= 9 {
                 9
-            } else if ema_acc >= 4.6 && remaining >= 7 {
+            } else if ema_acc >= t7 && remaining >= 7 {
                 7
             } else {
                 5
@@ -385,6 +390,12 @@ where
         stats.verify_gpu_ms += v_ms;
         if v_ms > 2.0 && v_ms < 200.0 {
             ema_fwd[m_verify] = 0.80 * ema_fwd[m_verify] + 0.20 * v_ms;
+            let slope = if eng.is_quantized { 1.8 } else { 3.0 };
+            for j in (m_verify + 1)..=12 {
+                if ema_fwd[j] < ema_fwd[j - 1] + slope {
+                    ema_fwd[j] = ema_fwd[j - 1] + slope;
+                }
+            }
         }
 
         // Verify trunk tokens against backbone argmax

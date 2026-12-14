@@ -51,6 +51,22 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     profile: bool,
 
+    /// Quantize dense FP8 projections + LM head to on-GPU H32 + Lloyd-Max QH4 (4.50 bpw)
+    #[arg(long, default_value_t = false)]
+    quant_dense: bool,
+
+    /// Quantize MoE experts on GPU at load time: none (MXFP4 4.25bpw), qh25 (w13=2.50/w2=3.50bpw), qh2 (all 2.50bpw)
+    #[arg(long, default_value = "none")]
+    moe_quant: String,
+
+    /// Verify-Consensus singleton-tail Swift routing threshold (0.0=off, recommended 0.68-0.75)
+    #[arg(long, default_value_t = 0.0)]
+    swift_k: f32,
+
+    /// Turbo preset (high-quality M5 Ultra speedup): --quant-dense --moe-quant qh25 --swift-k 0.90
+    #[arg(long, default_value_t = false)]
+    turbo: bool,
+
     #[command(subcommand)]
     cmd: Command,
 }
@@ -139,6 +155,22 @@ async fn main() {
     let cli = Cli::parse();
     let shader_dir = resolve_shader_dir(&cli.shader_dir);
 
+    let quant_dense = cli.quant_dense || cli.turbo;
+    let moe_quant_mode: u32 = match cli.moe_quant.to_lowercase().as_str() {
+        "qh2" => 2,
+        "qh25" | "qh2.5" => 1,
+        "none" | "mxfp4" if cli.turbo => 1,
+        "none" | "mxfp4" => 0,
+        other => panic!("Invalid --moe-quant value '{other}' (expected: none, qh25, qh2)"),
+    };
+    let swift_thresh = if cli.swift_k > 0.0 {
+        cli.swift_k
+    } else if cli.turbo {
+        0.90
+    } else {
+        0.0
+    };
+
     let tok = load_tokenizer(&cli.model_dir).expect("load tokenizer");
     let engram = build_engram_tables(&cli.model_dir).expect("build engram tables");
     let mut engine = DsxEngine::new(
@@ -150,6 +182,9 @@ async fn main() {
         cli.exact,
         !cli.no_dspark,
         cli.profile,
+        quant_dense,
+        moe_quant_mode,
+        swift_thresh,
         &engram,
     )
     .expect("initialize DsxEngine");

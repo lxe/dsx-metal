@@ -29,6 +29,9 @@ struct DsxConfig {
     engram_multipliers: *const i64,
     shortlist_ids: *const i32,
     shortlist_len: u32,
+    quant_dense: bool,
+    moe_quant_mode: u32,
+    swift_thresh: f32,
 }
 
 #[repr(C)]
@@ -120,12 +123,14 @@ pub struct DsxEngine {
     pub max_seq_len: u32,
     pub max_chunk: u32,
     pub has_shortlist: bool,
+    pub is_quantized: bool,
     in_shortlist: Vec<bool>,
 }
 
 unsafe impl Send for DsxEngine {}
 
 impl DsxEngine {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         model_dir: &Path,
         shader_dir: &Path,
@@ -135,6 +140,9 @@ impl DsxEngine {
         exact_mode: bool,
         enable_dspark: bool,
         enable_profile: bool,
+        quant_dense: bool,
+        moe_quant_mode: u32,
+        swift_thresh: f32,
         engram: &EngramTables,
     ) -> Result<Self, String> {
         let c_model = CString::new(model_dir.to_string_lossy().as_ref()).map_err(|e| e.to_string())?;
@@ -159,6 +167,9 @@ impl DsxEngine {
             engram_multipliers: engram.multipliers.as_ptr(),
             shortlist_ids: engram.shortlist_ids.as_ptr(),
             shortlist_len: engram.shortlist_ids.len() as u32,
+            quant_dense,
+            moe_quant_mode,
+            swift_thresh,
         };
 
         let raw = unsafe { dsx_create(&cfg) };
@@ -176,6 +187,7 @@ impl DsxEngine {
             max_seq_len,
             max_chunk,
             has_shortlist: !engram.shortlist_ids.is_empty(),
+            is_quantized: quant_dense || moe_quant_mode > 0 || swift_thresh > 0.0,
             in_shortlist,
         })
     }
