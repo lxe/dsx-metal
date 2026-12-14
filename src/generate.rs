@@ -1,0 +1,514 @@
+//! Prefill + Adaptive DSpark 3-Layer MTP + 1-Level Speculative Tree + Rolling N-gram Copy Drafter.
+
+use std::time::Instant;
+
+use crate::ffi::DsxEngine;
+
+pub const EOS_TOKEN_ID: i32 = 1;
+
+#[derive(Debug, Clone)]
+pub struct GenParams {
+    pub max_tokens: u32,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub seed: u64,
+    pub use_dspark: bool,
+    pub use_tree: bool,
+    pub use_ngram: bool,
+    pub use_prefix_cache: bool,
+    pub ced_prefill: bool,
+}
+
+impl Default for GenParams {
+    fn default() -> Self {
+        Self {
+            max_tokens: 512,
+            temperature: 0.0,
+            top_p: 0.95,
+            seed: 42,
+            use_dspark: true,
+            use_tree: true,
+            use_ngram: true,
+            use_prefix_cache: true,
+            ced_prefill: true,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct GenStats {
+    pub prompt_tokens: u32,
+    pub cached_tokens: u32,
+    pub generated_tokens: u32,
+    pub prefill_ms: f64,
+    pub decode_ms: f64,
+    pub verify_steps: u32,
+    pub draft_steps: u32,
+    pub tree_alt_hits: u32,
+    pub ngram_hits: u32,
+    pub draft_gpu_ms: f64,
+    pub verify_gpu_ms: f64,
+}
+
+impl GenStats {
+    pub fn prefill_tok_s(&self) -> f64 {
+        let computed = self.prompt_tokens.saturating_sub(self.cached_tokens);
+        if self.prefill_ms > 0.0 {
+            (computed as f64) * 1000.0 / self.prefill_ms
+        } else {
+            0.0
+        }
+    }
+
+    pub fn decode_tok_s(&self) -> f64 {
+        if self.decode_ms > 0.0 {
+            (self.generated_tokens as f64) * 1000.0 / self.decode_ms
+        } else {
+            0.0
+        }
+    }
+
+    pub fn avg_tokens_per_step(&self) -> f64 {
+        if self.verify_steps > 0 {
+            (self.generated_tokens as f64) / (self.verify_steps as f64)
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Fast rolling n-gram suffix matcher for code/JSON/repetitive copy drafting.
+fn find_ngram_draft(history: &[i32], max_draft: usize) -> Vec<i32> {
+    let n = history.len();
+    if n < 8 || max_draft == 0 {
+        return Vec::new();
+    }
+    for gram in [8usize, 6, 5] {
+        if n <= gram + 1 {
+            continue;
+        }
+        let needle = &history[n - gram..n];
+        // Search backwards up to 4096 tokens
+        let start_min = n.saturating_sub(4096);
+        let mut i = n - gram - 1;
+        loop {
+            if &history[i..i + gram] == needle {
+                let avail = (n - (i + gram)).min(max_draft);
+                if avail >= 4 {
+                    return history[i + gram..i + gram + avail].to_vec();
+                }
+            }
+            if i <= start_min {
+                break;
+            }
+            i -= 1;
+        }
+    }
+    Vec::new()
+}
+
+pub fn run_generation<F>(
+    eng: &mut DsxEngine,
+    prompt_ids: &[i32],
+    params: &GenParams,
+    on_token: F,
+) -> (Vec<i32>, GenStats)
+where
+    F: FnMut(i32) -> bool, // return false to stop early
+{
+    run_generation_with_ready(eng, prompt_ids, params, |_| {}, on_token)
+}
+
+pub fn run_generation_with_ready<R, F>(
+    eng: &mut DsxEngine,
+    prompt_ids: &[i32],
+    params: &GenParams,
+    on_ready: R,
+    mut on_token: F,
+) -> (Vec<i32>, GenStats)
+where
+    R: FnOnce(u32),
+    F: FnMut(i32) -> bool, // return false to stop early
+{
+    let mut stats = GenStats {
+        prompt_tokens: prompt_ids.len() as u32,
+        ..Default::default()
+    };
+    if prompt_ids.is_empty() || params.max_tokens == 0 {
+        on_ready(0);
+        return (Vec::new(), stats);
+    }
+
+    let greedy = params.temperature <= 1e-4;
+    let mut rng = if params.seed == 0 { 0x9e3779b97f4a7c15 } else { params.seed };
+    let can_dspark = params.use_dspark && eng.has_mtp() && greedy;
+
+    // 1. Prefix KV Cache Lookup
+    let t_prefill = Instant::now();
+    let (cached_len, mut mtp_seeded) = if params.use_prefix_cache {
+        eng.restore_best_prefix(prompt_ids)
+    } else {
+        eng.reset_kv();
+        (0, false)
+    };
+    stats.cached_tokens = cached_len;
+    on_ready(cached_len);
+
+    // 2. Multi-chunk Prefill with Double-Buffered Async Engram Prefetch + CED + Multi-Turn Prefix Snap
+    let total_p = prompt_ids.len() as u32;
+    let max_chunk = eng.max_chunk.min(2048);
+    if total_p > cached_len {
+        eng.prepare_engram(&prompt_ids[cached_len as usize..], cached_len);
+    }
+
+    // Save an exact prefix snapshot 4 tokens before the end (before <｜Assistant｜><think>\n)
+    // so multi-turn follow-ups reuse 100% of prior context even when <think> is stripped!
+    let pre_snap_pos: u32 = if params.use_prefix_cache && total_p >= 128 && total_p > cached_len + 8 {
+        total_p - 4
+    } else {
+        0
+    };
+
+    let mut pos = cached_len;
+    let mut first_tok = 0i32;
+    while pos < total_p {
+        let target_end = if pre_snap_pos > pos { pre_snap_pos } else { total_p };
+        let rem = target_end - pos;
+        let ch = rem.min(max_chunk);
+        let is_snap_boundary = pre_snap_pos > 0 && (pos + ch) == pre_snap_pos;
+        let is_last = (pos + ch) == total_p;
+        let next_start = if is_last { 0 } else { pos + ch };
+        let next_m = if is_last {
+            0
+        } else {
+            let nxt_end = if pre_snap_pos > next_start { pre_snap_pos } else { total_p };
+            (nxt_end - next_start).min(max_chunk)
+        };
+
+        let ced_mode = if !params.ced_prefill || total_p <= 256 || cached_len > 0 || (pre_snap_pos > 0 && pos >= pre_snap_pos) {
+            0
+        } else if !is_last && !is_snap_boundary {
+            1 // encoder-only (skip L20..39 on non-final chunks!)
+        } else {
+            2 // tail-128 CED
+        };
+
+        let seed_mtp = (is_last || is_snap_boundary) && can_dspark;
+        let (argmax_tok, _ms) = eng.forward(
+            &prompt_ids[pos as usize..(pos + ch) as usize],
+            pos,
+            false,
+            seed_mtp,
+            greedy,
+            ced_mode,
+            next_start,
+            next_m,
+            0,
+        );
+        if is_snap_boundary {
+            eng.save_kv_snapshot(&prompt_ids[..pre_snap_pos as usize], seed_mtp, total_p <= 4096);
+        }
+        if is_last {
+            first_tok = if greedy {
+                argmax_tok
+            } else {
+                eng.sample_logits(0, params.temperature, params.top_p, &mut rng)
+            };
+            if seed_mtp {
+                mtp_seeded = true;
+            }
+        }
+        pos += ch;
+    }
+    stats.prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+
+    if params.use_prefix_cache && total_p >= 32 {
+        eng.save_kv_snapshot(prompt_ids, mtp_seeded, total_p <= 4096);
+    }
+
+    // Emit first generated token
+    let mut generated = Vec::with_capacity(params.max_tokens as usize);
+    let mut history = Vec::with_capacity(prompt_ids.len() + params.max_tokens as usize);
+    history.extend_from_slice(prompt_ids);
+
+    let mut cur_tok = first_tok;
+    let mut cur_pos = total_p; // next backbone input position (for cur_tok)
+
+    generated.push(cur_tok);
+    history.push(cur_tok);
+    stats.generated_tokens = 1;
+    if cur_tok == EOS_TOKEN_ID || !on_token(cur_tok) || stats.generated_tokens >= params.max_tokens {
+        return (generated, stats);
+    }
+
+    // 3. Decode Loop (Serial M=1 or Adaptive DSpark + Tree + Rolling N-gram!)
+    let t_decode = Instant::now();
+    let mut n_new_mh: u32 = 0;
+    let mut mh_base_pos: u32 = total_p;
+    let mut ema_acc: f32 = 3.5;
+    let mut use_shortlist_draft = eng.has_shortlist;
+
+    // Online-calibrated M5 Ultra MoE verify latency curve & DSpark confidence calibration
+    let mut ema_fwd = [0.0f64; 13];
+    for m in 1..=12 {
+        ema_fwd[m] = 19.0 + 3.2 * ((m - 1) as f64);
+    }
+    let mut ema_draft_ms: f64 = 2.8;
+    let mut ema_cal_acc = [0.85f32; 11];
+    let mut ema_cal_conf = [0.85f32; 11];
+
+    while stats.generated_tokens < params.max_tokens && cur_pos + 12 < eng.max_seq_len {
+        let remaining = (params.max_tokens - stats.generated_tokens) as usize;
+
+        if !can_dspark || remaining <= 1 {
+            // Serial M=1 decode
+            let (argmax_tok, ms) = eng.forward(&[cur_tok], cur_pos, false, false, greedy, 0, 0, 0, 0);
+            stats.verify_steps += 1;
+            stats.verify_gpu_ms += ms;
+            let next_tok = if greedy {
+                argmax_tok
+            } else {
+                eng.sample_logits(0, params.temperature, params.top_p, &mut rng)
+            };
+            cur_pos += 1;
+            cur_tok = next_tok;
+            generated.push(cur_tok);
+            history.push(cur_tok);
+            stats.generated_tokens += 1;
+            if cur_tok == EOS_TOKEN_ID || !on_token(cur_tok) {
+                break;
+            }
+            continue;
+        }
+
+        // Check rolling n-gram copy drafter first (zero MTP cost when repeating long code/JSON!)
+        let mut verify_buf = Vec::with_capacity(12);
+        verify_buf.push(cur_tok);
+        let mut is_ngram_draft = false;
+        let mut trunk_len: u32 = 0;
+        let mut alt_toks = [0i32; 2];
+        let mut n_alt: usize = 0;
+        let mut last_conf = [0.0f32; 11];
+        let mut drafted_k: usize = 0;
+
+        if params.use_ngram && remaining >= 5 {
+            let ng = find_ngram_draft(&history, remaining.min(7));
+            if ng.len() >= 4 {
+                // CRITICAL: flush pending MTP KV before skipping draft_mtp so MTP cache stays continuous!
+                if n_new_mh > 0 {
+                    eng.flush_mtp_kv(n_new_mh, mh_base_pos);
+                    n_new_mh = 0;
+                }
+                verify_buf.extend_from_slice(&ng);
+                is_ngram_draft = true;
+            }
+        }
+
+        if !is_ngram_draft {
+            // Bandwidth-aware DSpark horizon: start at B=5, escalate when acceptance is high!
+            let b_draft: u32 = if ema_acc >= 8.2 && remaining >= 11 {
+                11
+            } else if ema_acc >= 6.4 && remaining >= 9 {
+                9
+            } else if ema_acc >= 4.6 && remaining >= 7 {
+                7
+            } else {
+                5
+            };
+            let want_tree = params.use_tree && b_draft == 5 && remaining >= 3;
+            let (drafts, conf, alts, alt_probs, d_ms) = eng.draft_mtp(
+                cur_tok,
+                cur_pos - 1,
+                n_new_mh,
+                mh_base_pos,
+                b_draft,
+                use_shortlist_draft,
+                want_tree,
+            );
+            stats.draft_steps += 1;
+            stats.draft_gpu_ms += d_ms;
+            if d_ms > 0.5 && d_ms < 25.0 {
+                ema_draft_ms = 0.85 * ema_draft_ms + 0.15 * d_ms;
+            }
+            let t_d = if d_ms > 0.5 && d_ms < 25.0 { d_ms } else { ema_draft_ms };
+
+            // Sunk-cost-correct expected tok/s optimizer using calibrated DSpark conf[0..max_d]
+            let max_d = (b_draft as usize).min(remaining - 1);
+            let mut trunk_cum = [1.0f64; 12];
+            let mut trunk_exp = [1.0f64; 12];
+            for k in 0..max_d {
+                last_conf[k] = conf[k];
+                let mult = (ema_cal_acc[k] / ema_cal_conf[k].max(1e-3)).clamp(if k >= 5 { 0.15 } else { 0.60 }, 1.25);
+                let pk = (conf[k] * mult).clamp(0.02, 0.98) as f64;
+                trunk_cum[k + 1] = trunk_cum[k] * pk;
+                trunk_exp[k + 1] = trunk_exp[k] + trunk_cum[k + 1];
+            }
+
+            let mut best_k: usize = 0;
+            let mut best_n_alt: usize = 0;
+            let mut best_rate = 1.0 / (t_d + ema_fwd[1]);
+            for k in 0..max_d {
+                let m_tot = (k + 2).min(12);
+                let rate = trunk_exp[k + 1] / (t_d + ema_fwd[m_tot]);
+                if rate > best_rate {
+                    best_rate = rate;
+                    best_k = k + 1;
+                    best_n_alt = 0;
+                }
+            }
+
+            // Evaluate 1-level tree leaf (alt[0]) ONLY if it strictly beats linear trunk tok/s!
+            if want_tree && best_k >= 1 && best_k <= 4 && alt_probs[0] >= 0.15 && alts[0] != drafts[0] {
+                let p_miss0 = (1.0 - trunk_cum[1]).max(0.0);
+                let gain_alt0 = (alt_probs[0] as f64).min(p_miss0);
+                let m_tree = (best_k + 2).min(7); // 1 cur + best_k drafts + 1 alt
+                let rate_tree = (trunk_exp[best_k] + gain_alt0) / (t_d + ema_fwd[m_tree]);
+                if rate_tree > best_rate {
+                    best_n_alt = 1;
+                }
+            }
+
+            drafted_k = best_k;
+            verify_buf.extend_from_slice(&drafts[..best_k]);
+            if best_n_alt == 1 {
+                trunk_len = verify_buf.len() as u32;
+                verify_buf.push(alts[0]);
+                alt_toks[0] = alts[0];
+                n_alt = 1;
+            }
+        }
+
+        let m_verify = verify_buf.len().min(12);
+        let k_trunk = if trunk_len > 0 { trunk_len as usize } else { verify_buf.len() };
+        let (_, v_ms) = eng.forward(&verify_buf, cur_pos, true, false, true, 0, 0, 0, trunk_len);
+        stats.verify_steps += 1;
+        stats.verify_gpu_ms += v_ms;
+        if v_ms > 2.0 && v_ms < 200.0 {
+            ema_fwd[m_verify] = 0.80 * ema_fwd[m_verify] + 0.20 * v_ms;
+        }
+
+        // Verify trunk tokens against backbone argmax
+        let mut accepted = 0usize; // number of draft tokens accepted (0..k_trunk-1)
+        let mut bonus_tok = eng.argmax_slot(0);
+        let mut hit_alt: Option<usize> = None;
+
+        if k_trunk > 1 && bonus_tok == verify_buf[1] {
+            accepted = 1;
+            for j in 1..(k_trunk - 1) {
+                let pred = eng.argmax_slot(j as u32);
+                if pred == verify_buf[j + 1] {
+                    accepted += 1;
+                } else {
+                    bonus_tok = pred;
+                    break;
+                }
+            }
+            if accepted == k_trunk - 1 {
+                bonus_tok = eng.argmax_slot((k_trunk - 1) as u32);
+            }
+        } else if trunk_len > 0 {
+            // Check 1-level speculative tree alternatives!
+            for a in 0..n_alt {
+                if bonus_tok == alt_toks[a] {
+                    hit_alt = Some(a);
+                    break;
+                }
+            }
+        }
+
+        // Update online confidence calibration for observed DSpark draft positions
+        if !is_ngram_draft && drafted_k > 0 {
+            let obs = (accepted + 1).min(drafted_k);
+            for k in 0..obs {
+                let hit = if k < accepted { 1.0f32 } else { 0.0f32 };
+                ema_cal_acc[k] = 0.90 * ema_cal_acc[k] + 0.10 * hit;
+                ema_cal_conf[k] = 0.90 * ema_cal_conf[k] + 0.10 * last_conf[k];
+            }
+        }
+
+        // Disable shortlist dynamically if backbone emits non-shortlist token (e.g. CJK/emoji)
+        if use_shortlist_draft && !eng.token_in_shortlist(bonus_tok) {
+            use_shortlist_draft = false;
+        }
+
+        if let Some(a_idx) = hit_alt {
+            // Tree alternative hit! Commit alt KV + emit alt_tok + bonus from alt slot!
+            stats.tree_alt_hits += 1;
+            let alt_tok = alt_toks[a_idx];
+            let alt_pos = cur_pos + 1;
+            eng.commit_tree_alt(a_idx as u32, alt_tok, alt_pos, trunk_len);
+            let next_after_alt = eng.argmax_slot(trunk_len + a_idx as u32);
+
+            let mut stop = false;
+            for &t in &[alt_tok, next_after_alt] {
+                if stats.generated_tokens >= params.max_tokens {
+                    stop = true;
+                    break;
+                }
+                generated.push(t);
+                history.push(t);
+                stats.generated_tokens += 1;
+                if t == EOS_TOKEN_ID || !on_token(t) {
+                    stop = true;
+                    break;
+                }
+            }
+            mh_base_pos = cur_pos;
+            n_new_mh = 2; // cur_pos (trunk[0]) + cur_pos+1 (alt committed into slot 1!)
+            cur_pos += 2;
+            cur_tok = next_after_alt;
+            ema_acc = 0.75 * ema_acc + 0.25 * 2.0;
+            if stop {
+                break;
+            }
+            continue;
+        }
+
+        // Normal trunk acceptance (1 + accepted total tokens advanced in backbone!)
+        if is_ngram_draft && accepted > 0 {
+            stats.ngram_hits += accepted as u32;
+        }
+        let new_pos = cur_pos + 1 + accepted as u32;
+        if accepted < k_trunk - 1 {
+            eng.rollback_r2_tail(accepted as u32, (new_pos & 1) == 1);
+        }
+
+        let mut stop = false;
+        // Emit accepted draft tokens verify_buf[1..=accepted]
+        for &t in &verify_buf[1..=accepted] {
+            if stats.generated_tokens >= params.max_tokens {
+                stop = true;
+                break;
+            }
+            generated.push(t);
+            history.push(t);
+            stats.generated_tokens += 1;
+            if t == EOS_TOKEN_ID || !on_token(t) {
+                stop = true;
+                break;
+            }
+        }
+        // Emit bonus/correction token
+        if !stop && stats.generated_tokens < params.max_tokens {
+            generated.push(bonus_tok);
+            history.push(bonus_tok);
+            stats.generated_tokens += 1;
+            if bonus_tok == EOS_TOKEN_ID || !on_token(bonus_tok) {
+                stop = true;
+            }
+        }
+
+        mh_base_pos = cur_pos;
+        n_new_mh = 1 + accepted as u32;
+        cur_pos = new_pos;
+        cur_tok = bonus_tok;
+        ema_acc = 0.75 * ema_acc + 0.25 * (n_new_mh as f32);
+
+        if stop {
+            break;
+        }
+    }
+
+    stats.decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
+    (generated, stats)
+}
