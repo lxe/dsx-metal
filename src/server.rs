@@ -1,0 +1,426 @@
+//! Axum HTTP Server integrating official DeepSeek-V4.1 `deepseek-recipe`
+//! for OpenAI `/v1/chat/completions`, `/v1/responses`, and Anthropic `/v1/messages`.
+
+use std::collections::VecDeque;
+use std::pin::pin;
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use axum::extract::State;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use deepseek_recipe::anthropic::MessagesRequest;
+use deepseek_recipe::openai::{ChatCompletionRequest, ResponsesRequest};
+use deepseek_recipe::request::{
+    ConversationRequest, ConversionError, ConversionOptions, ModelVersion, ProtocolRequest,
+};
+use deepseek_recipe::response::{Accumulate, ProtocolResponse};
+use deepseek_recipe::stream::{
+    ChunkGenerator, InferenceChunk, InferenceFinishReason, PromptUsage, StreamProcessor,
+};
+use deepseek_recipe_encoding::v4::dsv41::DeepseekV41Encoding;
+use deepseek_recipe_encoding::{PromptEncoding, PromptTokenizer};
+use futures::StreamExt;
+use serde::Serialize;
+use serde_json::json;
+use tokenizers::Tokenizer;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::UnboundedReceiverStream;
+
+use crate::ffi::DsxEngine;
+use crate::generate::{EOS_TOKEN_ID, GenParams, run_generation_with_ready};
+
+#[derive(Debug, Clone, Default)]
+pub struct LiveTelemetry {
+    pub state: String,
+    pub instant_tok_per_sec: f64,
+    pub decode_tok_per_sec: f64,
+    pub last_decode_tok_per_sec: f64,
+    pub prefill_tok_per_sec: f64,
+    pub last_prefill_tok_per_sec: f64,
+    pub last_avg_tok_per_step: f64,
+    pub decoded_tokens: u64,
+    pub total_tokens_served: u64,
+    pub total_requests: u64,
+    pub last_cached_tokens: u32,
+}
+
+pub struct ServerState {
+    pub engine: Mutex<DsxEngine>,
+    pub tokenizer: Arc<Tokenizer>,
+    pub encoding: DeepseekV41Encoding,
+    pub model_name: String,
+    pub ctx_limit: u32,
+    pub default_dspark: bool,
+    pub default_ced: bool,
+    pub telemetry: Arc<Mutex<LiveTelemetry>>,
+}
+
+fn conversion_options(model_name: &str) -> ConversionOptions {
+    ConversionOptions::default()
+        .with_model_alias("deepseek-flash", ModelVersion::DeepseekV41Flash)
+        .with_model_alias("DeepSeek-V4.1-Flash", ModelVersion::DeepseekV41Flash)
+        .with_model_alias("DeepSeek-V4.1-Flash-1214", ModelVersion::DeepseekV41Flash)
+        .with_model_alias(model_name, ModelVersion::DeepseekV41Flash)
+}
+
+fn gen_request_id() -> String {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("dsx-{ts:x}")
+}
+
+fn error_response(err: ConversionError) -> Response {
+    let status = StatusCode::from_u16(err.status_code()).unwrap_or(StatusCode::BAD_REQUEST);
+    let body = err.into_error_response();
+    (status, Json(body)).into_response()
+}
+
+pub async fn serve(state: Arc<ServerState>, host: &str, port: u16) -> Result<(), String> {
+    let app = Router::new()
+        .route("/health", get(handle_health))
+        .route("/slots", get(handle_slots))
+        .route("/v1/models", get(handle_models))
+        .route("/v1/chat/completions", post(handle_chat_completions))
+        .route("/v1/responses", post(handle_responses))
+        .route("/v1/messages", post(handle_messages))
+        .with_state(state);
+
+    let addr = format!("{host}:{port}");
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .map_err(|e| format!("Failed to bind {addr}: {e}"))?;
+    eprintln!("[server] dsx-metal listening on http://{addr}");
+    eprintln!("[server] Endpoints: /v1/chat/completions, /v1/responses, /v1/messages, /v1/models, /health");
+    axum::serve(listener, app)
+        .await
+        .map_err(|e| format!("Server error: {e}"))
+}
+
+async fn handle_health(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
+    Json(json!({
+        "status": "ok",
+        "engine": "dsx-metal",
+        "model": state.model_name,
+        "backend": "Apple M5 Ultra Metal 4.1 NAX"
+    }))
+}
+
+async fn handle_slots(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
+    let t = state.telemetry.lock().unwrap().clone();
+    Json(json!([{
+        "id": 0,
+        "n_ctx": state.ctx_limit,
+        "model": state.model_name,
+        "live": {
+            "state": if t.state.is_empty() { "idle" } else { t.state.as_str() },
+            "instant_tok_per_sec": t.instant_tok_per_sec,
+            "decode_tok_per_sec": t.decode_tok_per_sec,
+            "last_decode_tok_per_sec": t.last_decode_tok_per_sec,
+            "prefill_tok_per_sec": t.prefill_tok_per_sec,
+            "last_prefill_tok_per_sec": t.last_prefill_tok_per_sec,
+            "last_avg_tok_per_step": t.last_avg_tok_per_step,
+            "decoded_tokens": t.decoded_tokens,
+            "total_tokens_served": t.total_tokens_served,
+            "total_requests": t.total_requests,
+            "last_cached_tokens": t.last_cached_tokens,
+        }
+    }]))
+}
+
+async fn handle_models(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Json(json!({
+        "object": "list",
+        "data": [
+            {
+                "id": state.model_name,
+                "object": "model",
+                "created": created,
+                "owned_by": "dsx-metal"
+            },
+            {
+                "id": "DeepSeek-V4.1-Flash",
+                "object": "model",
+                "created": created,
+                "owned_by": "dsx-metal"
+            }
+        ]
+    }))
+}
+
+async fn handle_chat_completions(
+    State(state): State<Arc<ServerState>>,
+    body: axum::body::Bytes,
+) -> Response {
+    dispatch_protocol::<ChatCompletionRequest>(state, &body).await
+}
+
+async fn handle_responses(
+    State(state): State<Arc<ServerState>>,
+    body: axum::body::Bytes,
+) -> Response {
+    dispatch_protocol::<ResponsesRequest>(state, &body).await
+}
+
+async fn handle_messages(
+    State(state): State<Arc<ServerState>>,
+    body: axum::body::Bytes,
+) -> Response {
+    dispatch_protocol::<MessagesRequest>(state, &body).await
+}
+
+async fn dispatch_protocol<T>(state: Arc<ServerState>, body: &[u8]) -> Response
+where
+    T: ProtocolRequest + serde::de::DeserializeOwned,
+    T::Response: Serialize,
+    <<T::Response as ProtocolResponse>::ChunkGenerator as ChunkGenerator>::Chunk: Serialize + Send,
+{
+    let caller_temp: Option<f32> = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("temperature").and_then(|t| t.as_f64()))
+        .map(|t| t as f32);
+    let raw_req: T = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => return error_response(ConversionError::bad_request(format!("Invalid JSON: {e}"))),
+    };
+    let req: ConversationRequest = match raw_req.convert(conversion_options(&state.model_name)) {
+        Ok(r) => r,
+        Err(e) => return error_response(e),
+    };
+
+    let prompt_u32 = match state.encoding.encode(&req.conversation) {
+        Ok(ids) => ids,
+        Err(e) => return error_response(ConversionError::internal(format!("Prompt encode failed: {e}"))),
+    };
+    let prompt_ids: Vec<i32> = prompt_u32.iter().map(|&x| x as i32).collect();
+    let max_tokens = match req.resolve_max_tokens(prompt_ids.len() as u32, state.ctx_limit) {
+        Ok(m) => m,
+        Err(e) => return error_response(e),
+    };
+    // Preserve explicit caller temperature (default 0.0 -> fast DSpark) instead of deepseek-recipe's forced 1.0
+    let temperature = caller_temp.unwrap_or(0.0);
+    let top_p = req.inference_options.top_p.unwrap_or(0.95);
+    let seed = req.inference_options.seed.unwrap_or(42);
+    let stream_mode = req.stream;
+
+    let req_id = gen_request_id();
+    let model = state.model_name.clone();
+    let generator = T::chunk_generator(&req, req_id.clone(), model.clone());
+    let processor = StreamProcessor::new(generator, req.parsing_options);
+
+    let (tx, rx) = mpsc::unbounded_channel::<InferenceChunk>();
+    let state_bg = Arc::clone(&state);
+    let gen_params = GenParams {
+        max_tokens,
+        temperature,
+        top_p,
+        seed,
+        use_dspark: state.default_dspark,
+        use_tree: state.default_dspark,
+        use_ngram: true,
+        use_prefix_cache: true,
+        ced_prefill: state.default_ced,
+    };
+
+    let req_id_bg = req_id.clone();
+    let prompt_len_total = prompt_ids.len();
+
+    // Spawn blocking GPU inference task streaming token pieces over channel
+    tokio::task::spawn_blocking(move || {
+        let mut eng = state_bg.engine.lock().unwrap();
+        let t_prefill_start = Instant::now();
+        {
+            let mut tel = state_bg.telemetry.lock().unwrap();
+            tel.state = "prefill".into();
+            tel.decoded_tokens = 0;
+            tel.instant_tok_per_sec = 0.0;
+            tel.decode_tok_per_sec = 0.0;
+            tel.prefill_tok_per_sec = 0.0;
+            tel.last_cached_tokens = 0;
+            tel.total_requests += 1;
+        }
+        let mut t_decode_start: Option<Instant> = None;
+        let mut recent_toks: VecDeque<Instant> = VecDeque::with_capacity(128);
+        let mut prev_text_len = 0usize;
+        let mut emitted_ids: Vec<u32> = Vec::with_capacity(gen_params.max_tokens as usize);
+
+        let (out_ids, stats) = run_generation_with_ready(
+            &mut eng,
+            &prompt_ids,
+            &gen_params,
+            |cached| {
+                {
+                    let mut tel = state_bg.telemetry.lock().unwrap();
+                    tel.last_cached_tokens = cached;
+                }
+                let _ = tx.send(InferenceChunk::Ready {
+                    system_fingerprint: Some("dsx-metal-m5-ultra".into()),
+                    prompt_usage: PromptUsage {
+                        prompt_tokens: prompt_len_total,
+                        prompt_cache_hit_tokens: cached as usize,
+                    },
+                });
+            },
+            |tok| {
+                let now = Instant::now();
+                let dec_t0 = match t_decode_start {
+                    Some(t0) => t0,
+                    None => {
+                        let pf_s = t_prefill_start.elapsed().as_secs_f64().max(1e-4);
+                        let mut tel = state_bg.telemetry.lock().unwrap();
+                        let computed = prompt_len_total.saturating_sub(tel.last_cached_tokens as usize);
+                        let pf_tps = (computed as f64) / pf_s;
+                        tel.state = "decode".into();
+                        tel.prefill_tok_per_sec = pf_tps;
+                        tel.last_prefill_tok_per_sec = pf_tps;
+                        t_decode_start = Some(now);
+                        now
+                    }
+                };
+                recent_toks.push_back(now);
+                while let Some(&front) = recent_toks.front() {
+                    if now.duration_since(front).as_secs_f64() > 0.40 && recent_toks.len() > 2 {
+                        recent_toks.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                {
+                    let mut tel = state_bg.telemetry.lock().unwrap();
+                    tel.decoded_tokens += 1;
+                    let dec_el = now.duration_since(dec_t0).as_secs_f64();
+                    if dec_el > 0.02 {
+                        tel.decode_tok_per_sec = (tel.decoded_tokens as f64) / dec_el;
+                    }
+                    if recent_toks.len() >= 2 {
+                        let win = now.duration_since(*recent_toks.front().unwrap()).as_secs_f64();
+                        if win > 0.02 {
+                            tel.instant_tok_per_sec = ((recent_toks.len() - 1) as f64) / win;
+                        }
+                    }
+                }
+                if tok == EOS_TOKEN_ID {
+                    return false;
+                }
+                emitted_ids.push(tok as u32);
+                if let Ok(full) = state_bg.tokenizer.decode(&emitted_ids, false) {
+                    if full.len() > prev_text_len && full.is_char_boundary(prev_text_len) {
+                        let delta = &full[prev_text_len..];
+                        if !delta.contains('\u{FFFD}') {
+                            prev_text_len = full.len();
+                            if tx
+                                .send(InferenceChunk::Text {
+                                    content: delta.to_string(),
+                                    token_count: 1,
+                                })
+                                .is_err()
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                true
+            },
+        );
+
+        {
+            let mut tel = state_bg.telemetry.lock().unwrap();
+            tel.state = "idle".into();
+            tel.instant_tok_per_sec = 0.0;
+            if stats.decode_tok_s() > 0.0 {
+                tel.last_decode_tok_per_sec = stats.decode_tok_s();
+                tel.decode_tok_per_sec = stats.decode_tok_s();
+            }
+            if stats.prefill_tok_s() > 0.0 {
+                tel.last_prefill_tok_per_sec = stats.prefill_tok_s();
+            }
+            tel.last_avg_tok_per_step = stats.avg_tokens_per_step();
+            tel.last_cached_tokens = stats.cached_tokens;
+            tel.total_tokens_served += stats.generated_tokens as u64;
+            tel.decoded_tokens = 0;
+        }
+
+        // Flush any trailing partial bytes
+        if let Ok(full) = state_bg.tokenizer.decode(&emitted_ids, false) {
+            if full.len() > prev_text_len && full.is_char_boundary(prev_text_len) {
+                let _ = tx.send(InferenceChunk::Text {
+                    content: full[prev_text_len..].to_string(),
+                    token_count: 0,
+                });
+            }
+        }
+
+        let hit_eos = out_ids.last() == Some(&EOS_TOKEN_ID);
+        let finish_reason = if hit_eos {
+            InferenceFinishReason::Stop
+        } else {
+            InferenceFinishReason::Length
+        };
+        let _ = tx.send(InferenceChunk::Finish { finish_reason });
+        eprintln!(
+            "[req {}] prompt={} (cached={}) {:.1}ms ({:.0} t/s) | gen={} {:.1}ms ({:.1} t/s, {:.2} tok/step, tree_alt={}, ngram={})",
+            req_id_bg,
+            stats.prompt_tokens,
+            stats.cached_tokens,
+            stats.prefill_ms,
+            stats.prefill_tok_s(),
+            stats.generated_tokens,
+            stats.decode_ms,
+            stats.decode_tok_s(),
+            stats.avg_tokens_per_step(),
+            stats.tree_alt_hits,
+            stats.ngram_hits
+        );
+    });
+
+    let inf_stream = UnboundedReceiverStream::new(rx);
+
+    if stream_mode {
+        let events = processor.into_protocol_stream(inf_stream).map(|chunk| {
+            let chunk = chunk.map_err(|e| std::io::Error::other(e.to_string()))?;
+            let data = serde_json::to_string(&chunk)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            let frame = match <T::Response as ProtocolResponse>::sse_event_name(&chunk) {
+                Some(ev) => format!("event: {ev}\ndata: {data}\n\n"),
+                None => format!("data: {data}\n\n"),
+            };
+            Ok::<_, std::io::Error>(frame)
+        });
+        let done = <T::Response as ProtocolResponse>::sse_done_data()
+            .map(|d| Ok::<_, std::io::Error>(format!("data: {d}\n\n")));
+        let body_stream = events.chain(futures::stream::iter(done));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        headers.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
+        (StatusCode::OK, headers, axum::body::Body::from_stream(body_stream)).into_response()
+    } else {
+        let created = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut response = T::Response::new(req_id, model, created, prompt_len_total, 0);
+        let mut chunks = pin!(processor.into_protocol_stream(inf_stream));
+        while let Some(chunk) = chunks.next().await {
+            match chunk {
+                Ok(c) => response.accumulate(c),
+                Err(e) => return error_response(ConversionError::internal(e.to_string())),
+            }
+        }
+        (StatusCode::OK, Json(response)).into_response()
+    }
+}
+
+pub fn build_encoding(tokenizer: &Tokenizer) -> DeepseekV41Encoding {
+    DeepseekV41Encoding::new().with_tokenizer(PromptTokenizer::new(tokenizer))
+}
