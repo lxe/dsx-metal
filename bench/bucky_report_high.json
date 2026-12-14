@@ -1,0 +1,27 @@
+{
+  "turn1_ok": true,
+  "turn1_wall_s": 221.99,
+  "turn1_last_prefill_tps": 286.1,
+  "turn1_last_decode_tps": 89.9,
+  "turn1_acc_x": 3.44,
+  "turn2_ok": false,
+  "turn2_wall_s": 240.4,
+  "turn2_last_prefill_tps": 1615.7,
+  "turn2_last_decode_tps": 83.4,
+  "turn2_acc_x": 3.24,
+  "total_wall_s": 476.3,
+  "session_tokens": 40532,
+  "peak_decode_tps": 181.8,
+  "median_decode_tps": 92.6,
+  "peak_prefill_tps": 2268.5,
+  "hud_final": "dsx-m5  DS-V4.1-Flash NAX\u00b764K \u25cf PRE      0 t/s AVG 116.9 PK 181.8 TOK 40532\n t/s [\u2581\u2581\u2581\u2581\u2581\u2581\u2581\u2581\u2581\u2581\u2581\u2581\u2581\u2581\u2581\u2581\u2581\u2581] M5 Ultra 288G/512G PP 2.3K ACC 5.6x DSPARK+NAX",
+  "pi_tail": " 49l\")\n  294         else:\n      ...\n\n\n\u2500\u2500 \u280b Working \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n\n\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n~/dsx-m5-bucky-demo\n\u219135k \u219341k R84k CH57.2% 69.4%/66k (auto)  Deep",
+  "marks_s": {
+    "write": 122.1,
+    "bucky1": 224.7,
+    "edit": 347.9,
+    "bucky2": 471.8
+  },
+  "mp4_1x": "/home/lxe/.gemini/antigravity/brain/3a5d9b4d-3485-4984-aca7-8e54cc7f92cd/dsx-m5-bucky-60fps-1x.mp4",
+  "mp4_3x": "/home/lxe/.gemini/antigravity/brain/3a5d9b4d-3485-4984-aca7-8e54cc7f92cd/dsx-m5-bucky-60fps-3x.mp4"
+}

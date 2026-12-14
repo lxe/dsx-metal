@@ -1,0 +1,27 @@
+{
+  "turn1_ok": true,
+  "turn1_wall_s": 151.75,
+  "turn1_last_prefill_tps": 420.7,
+  "turn1_last_decode_tps": 81.2,
+  "turn1_acc_x": 2.94,
+  "turn2_ok": true,
+  "turn2_wall_s": 106.05,
+  "turn2_last_prefill_tps": 326.1,
+  "turn2_last_decode_tps": 83.1,
+  "turn2_acc_x": 3.04,
+  "total_wall_s": 271.71,
+  "session_tokens": 23077,
+  "peak_decode_tps": 183.8,
+  "median_decode_tps": 104.7,
+  "peak_prefill_tps": 2373.6,
+  "hud_final": "dsx-m5  DS-V4.1-Flash NAX\u00b764K \u25cb IDL  83.1 t/s AVG  83.1 PK 187.2 TOK 23077\n t/s [\u2581\u2581\u2581\u2581\u2581\u2581\u2581\u2581\u2581\u2581\u2581\u2581\u2581\u2581\u2581\u2581\u2581\u2581] M5 Ultra 288G/512G PP 2.4K ACC 3.0x DSPARK+NAX",
+  "pi_tail": " spin kicks, a counter-rotating golden-amber\n icosahedron core, and fading mint-emerald\n bounce rings, with no errors (exit=124 is\n timeout's normal status).\n\n\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n\n\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n~/dsx-m5-bucky-demo\n\u219133k \u219323k R165k CH99.7% 50.9%/66k (auto)  Dee",
+  "marks_s": {
+    "write": 83.46,
+    "bucky1": 154.46,
+    "edit": 210.48,
+    "bucky2": 267.21
+  },
+  "mp4_1x": "/home/lxe/.gemini/antigravity/brain/3a5d9b4d-3485-4984-aca7-8e54cc7f92cd/dsx-m5-bucky-low-60fps-1x.mp4",
+  "mp4_3x": "/home/lxe/.gemini/antigravity/brain/3a5d9b4d-3485-4984-aca7-8e54cc7f92cd/dsx-m5-bucky-low-60fps-3x.mp4"
+}
