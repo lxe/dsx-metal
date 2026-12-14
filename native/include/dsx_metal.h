@@ -29,6 +29,10 @@ typedef struct {
     // Optional ASCII+Special shortlist for fast DSpark drafting
     const int32_t* shortlist_ids;
     uint32_t shortlist_len;
+    // Quantization & Swift MoE routing options (default false/0/0.0 = bit-exact lossless)
+    bool     quant_dense;     // H32 + Lloyd-Max QH4 (4.50 bpw) for dense FP8 projections + LM head
+    uint32_t moe_quant_mode;  // 0=lossless MXFP4, 1=QH25 (w1/w3 QH2 + w2 QH3), 2=QH2 (all QH2)
+    float    swift_thresh;    // 0.0=off; >0=Verify-Consensus singleton-tail rank>=4 pruning threshold
 } DsxConfig;
 
 typedef struct {
@@ -88,6 +92,7 @@ void dsx_draft_mtp(
     double* gpu_ms_out
 );
 
+void dsx_flush_mtp_kv(DsxEngine* eng, uint32_t n_new_mh, uint32_t mh_base_pos);
 void dsx_rollback_r2_tail(DsxEngine* eng, uint32_t accepted_idx, bool new_pos_is_odd);
 void dsx_commit_tree_alt(DsxEngine* eng, uint32_t alt_idx, int32_t alt_tok, uint32_t alt_pos, uint32_t trunk_len);
 

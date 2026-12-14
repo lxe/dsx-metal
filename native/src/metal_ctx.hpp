@@ -95,7 +95,50 @@ namespace dsx {
     X(markov_add_top3_tg) \
     X(reduce_tg_argmax_step) \
     X(reduce_tg_top3_step) \
-    X(dspark_confidence_n)
+    X(dspark_confidence_n) \
+    X(quantize_fp8_to_qh4) \
+    X(quantize_bf16_to_qh4) \
+    X(hadamard32_bf16) \
+    X(rmsnorm_bf16_h32) \
+    X(hc_pre_rmsnorm_h32) \
+    X(hc_post_rms_pre_norm_h32) \
+    X(moe_reduce_hc_post_rms_pre_norm_h32) \
+    X(qh4_gemv_m1) X(qh4_gemv_m2) X(qh4_gemv_m3) X(qh4_gemv_m4) \
+    X(qh4_gemv_m5) X(qh4_gemv_m6) X(qh4_gemv_m7) X(qh4_gemv_m8) \
+    X(qh4_gemv_m9) X(qh4_gemv_m10) X(qh4_gemv_m11) X(qh4_gemv_m12) \
+    X(qh4_wq_b_rope_m1) X(qh4_wq_b_rope_m2) X(qh4_wq_b_rope_m3) X(qh4_wq_b_rope_m4) \
+    X(qh4_wq_b_rope_m5) X(qh4_wq_b_rope_m6) X(qh4_wq_b_rope_m7) X(qh4_wq_b_rope_m8) \
+    X(qh4_wq_b_rope_m9) X(qh4_wq_b_rope_m10) X(qh4_wq_b_rope_m11) X(qh4_wq_b_rope_m12) \
+    X(qh4_wo_a_m1) X(qh4_wo_a_m2) X(qh4_wo_a_m3) X(qh4_wo_a_m4) \
+    X(qh4_wo_a_m5) X(qh4_wo_a_m6) X(qh4_wo_a_m7) X(qh4_wo_a_m8) \
+    X(qh4_wo_a_m9) X(qh4_wo_a_m10) X(qh4_wo_a_m11) X(qh4_wo_a_m12) \
+    X(qh4_shared_w13_m1) X(qh4_shared_w13_m2) X(qh4_shared_w13_m3) X(qh4_shared_w13_m4) \
+    X(qh4_shared_w13_m5) X(qh4_shared_w13_m6) X(qh4_shared_w13_m7) X(qh4_shared_w13_m8) \
+    X(qh4_shared_w13_m9) X(qh4_shared_w13_m10) X(qh4_shared_w13_m11) X(qh4_shared_w13_m12) \
+    X(qh4_head_m1) X(qh4_head_m2) X(qh4_head_m3) X(qh4_head_m4) \
+    X(qh4_head_m5) X(qh4_head_m6) X(qh4_head_m7) X(qh4_head_m8) \
+    X(qh4_head_m9) X(qh4_head_m10) X(qh4_head_m11) X(qh4_head_m12) \
+    X(qh4_head_m1_fast_argmax) \
+    X(qh4_head_fast_argmax_m2) X(qh4_head_fast_argmax_m3) X(qh4_head_fast_argmax_m4) \
+    X(qh4_head_fast_argmax_m5) X(qh4_head_fast_argmax_m6) X(qh4_head_fast_argmax_m7) \
+    X(qh4_head_fast_argmax_m8) X(qh4_head_fast_argmax_m9) X(qh4_head_fast_argmax_m10) \
+    X(qh4_head_fast_argmax_m11) X(qh4_head_fast_argmax_m12) \
+    X(qh4_gemm_prefill_nax_64x128) \
+    X(qh4_gemm_prefill_nax_64x64) \
+    X(qh4_wo_a_prefill_nax) \
+    X(qh4_shared_w13_prefill_nax) \
+    X(quantize_mxfp4_to_qh2) \
+    X(quantize_mxfp4_to_qh3) \
+    X(qh2_moe_w13_swiglu_m1) \
+    X(qh2_moe_w2_reduce_add_shared_m1) \
+    X(qh3_moe_w2_reduce_add_shared_m1) \
+    X(qh2_moe_w13_dedup) \
+    X(qh2_moe_w2_dedup) \
+    X(qh3_moe_w2_dedup) \
+    X(qh2_grouped_w13_swiglu_nax_32) \
+    X(qh2_grouped_w13_swiglu_nax_16) \
+    X(qh2_grouped_w2_nax_32) \
+    X(qh3_grouped_w2_nax_32)
 
 enum PsoId : uint32_t {
 #define X(name) PSO_##name,
@@ -155,12 +198,13 @@ public:
                      double([device recommendedMaxWorkingSetSize]) / (1024.0 * 1024.0 * 1024.0),
                      double([device maxBufferLength]) / (1024.0 * 1024.0 * 1024.0));
 
-        // Concatenate modular shaders 00..03 in order
-        static const char* files[4] = {
-            "00_common.metal", "01_dense_m5.metal", "02_moe_mxfp4.metal", "03_csa2_attn.metal"
+        // Concatenate modular shaders 00..05 in order
+        static const char* files[6] = {
+            "00_common.metal", "01_dense_m5.metal", "02_moe_mxfp4.metal",
+            "03_csa2_attn.metal", "04_quant_h32.metal", "05_moe_qh2.metal"
         };
         std::ostringstream ss;
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 6; ++i) {
             std::string p = shader_dir + "/" + files[i];
             std::ifstream ifs(p);
             if (!ifs) {

@@ -24,7 +24,7 @@ struct GroupParams      { uint32_t M, G, R, D; };
 struct NormParams       { uint32_t M, D; float eps; };
 struct HcParams         { uint32_t M, D, hc, sinkhorn_iters; float norm_eps, hc_eps; };
 struct RopeParams       { uint32_t M, H, D, rope_dim, start_pos, inverse, stride_pos, trunk_len; };
-struct MoeGateParams    { uint32_t M, E, K, topk; float route_scale; };
+struct MoeGateParams    { uint32_t M, E, K, topk; float route_scale; float swift_thresh; };
 struct MoeParams        { uint32_t M, N, K, topk, num_pairs; float swiglu_limit; };
 struct MoeHcFusedParams { uint32_t M, D, topk; float eps; };
 struct GatherParams     { uint32_t V_short, K; };
@@ -51,6 +51,7 @@ struct IndexerParams {
 
 struct FP8Weight {
     uint32_t N = 0, K = 0;
+    bool is_qh4 = false;
     id<MTLBuffer> w = nil;
     id<MTLBuffer> s = nil;
 };
@@ -63,6 +64,7 @@ struct LayerWeights {
     int engram_slot = -1;
     uint32_t n_routed_experts = 384;
     uint32_t topk_experts = 6;
+    uint32_t moe_quant_mode = 0; // 0=MXFP4, 1=QH25 (w1/w3 QH2, w2 QH3), 2=QH2 (all QH2)
 
     id<MTLBuffer> hc_attn_fn = nil, hc_attn_base = nil, hc_attn_scale = nil;
     id<MTLBuffer> hc_ffn_fn = nil,  hc_ffn_base = nil,  hc_ffn_scale = nil;
@@ -158,17 +160,58 @@ static id<MTLBuffer> load_buf(MetalCtx& mtl, const SafetensorsRepo& repo, const 
     }
 }
 
-static FP8Weight load_fp8(MetalCtx& mtl, const SafetensorsRepo& repo, const std::string& prefix) {
+static FP8Weight load_fp8(MetalCtx& mtl, const SafetensorsRepo& repo, const std::string& prefix, bool quant_qh4) {
     FP8Weight fw;
     auto it = repo.tensors.find(prefix + ".weight");
     if (it == repo.tensors.end()) {
         std::fprintf(stderr, "[engine] Missing FP8 weight: %s.weight\n", prefix.c_str());
         std::abort();
     }
-    fw.N = uint32_t(it->second.shape[0]);
-    fw.K = uint32_t(it->second.shape[1]);
-    fw.w = load_buf(mtl, repo, prefix + ".weight");
-    fw.s = load_buf(mtl, repo, prefix + ".scale");
+    if (it->second.shape.size() == 3) {
+        fw.N = uint32_t(it->second.shape[0] * it->second.shape[1]);
+        fw.K = uint32_t(it->second.shape[2]);
+    } else {
+        fw.N = uint32_t(it->second.shape[0]);
+        fw.K = uint32_t(it->second.shape[1]);
+    }
+    if (!quant_qh4) {
+        fw.w = load_buf(mtl, repo, prefix + ".weight");
+        fw.s = load_buf(mtl, repo, prefix + ".scale");
+        fw.is_qh4 = false;
+        return fw;
+    }
+    // On-GPU load-time H32 + Lloyd-Max QH4 (4.50 bpw) quantization directly from non-resident staging!
+    auto it_s = repo.tensors.find(prefix + ".scale");
+    if (it_s == repo.tensors.end()) {
+        std::fprintf(stderr, "[engine] Missing FP8 scale: %s.scale\n", prefix.c_str());
+        std::abort();
+    }
+    @autoreleasepool {
+        id<MTLBuffer> stg_w = mtl.alloc_staging(it->second.nbytes);
+        id<MTLBuffer> stg_s = mtl.alloc_staging(it_s->second.nbytes);
+        if (!repo.read_tensor(prefix + ".weight", [stg_w contents], it->second.nbytes) ||
+            !repo.read_tensor(prefix + ".scale",  [stg_s contents], it_s->second.nbytes)) {
+            std::fprintf(stderr, "[engine] Failed reading FP8 tensor: %s\n", prefix.c_str());
+            std::abort();
+        }
+        size_t w_bytes = size_t(fw.N) * (fw.K / 2u);
+        size_t s_bytes = size_t(fw.N) * (fw.K / 32u) * 2u;
+        fw.w = mtl.alloc_private_ro(w_bytes);
+        fw.s = mtl.alloc_private_ro(s_bytes);
+        fw.is_qh4 = true;
+
+        GemmParams QP{1u, fw.N, fw.K};
+        id<MTLCommandBuffer> cb = [mtl.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        mtl.set_pso(enc, PSO_quantize_fp8_to_qh4);
+        mtl.set_buf(enc, stg_w, 0, 0); mtl.set_buf(enc, stg_s, 0, 1);
+        mtl.set_buf(enc, fw.w, 0, 2);  mtl.set_buf(enc, fw.s, 0, 3);
+        mtl.set_bytes(enc, &QP, sizeof(QP), 4);
+        mtl.disp_tg(enc, MTLSizeMake(fw.K / 32u, fw.N, 1), MTLSizeMake(32, 1, 1));
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+    }
     return fw;
 }
 
@@ -178,7 +221,9 @@ static bool is_in(int v, std::initializer_list<int> lst) {
 }
 
 static void load_layer_common(MetalCtx& mtl, const SafetensorsRepo& repo,
-                              const std::string& p, LayerWeights& L) {
+                              const std::string& p, LayerWeights& L,
+                              bool quant_dense, uint32_t moe_quant_mode) {
+    L.moe_quant_mode = moe_quant_mode;
     L.hc_attn_fn    = load_buf(mtl, repo, p + "hc_attn_fn");
     L.hc_attn_base  = load_buf(mtl, repo, p + "hc_attn_base");
     L.hc_attn_scale = load_buf(mtl, repo, p + "hc_attn_scale");
@@ -189,19 +234,19 @@ static void load_layer_common(MetalCtx& mtl, const SafetensorsRepo& repo,
     L.ffn_norm      = load_buf(mtl, repo, p + "ffn_norm.weight");
 
     L.attn_sink = load_buf(mtl, repo, p + "attn.attn_sink");
-    L.wq_a      = load_fp8(mtl, repo, p + "attn.wq_a");
+    L.wq_a      = load_fp8(mtl, repo, p + "attn.wq_a", quant_dense);
     L.q_norm    = load_buf(mtl, repo, p + "attn.q_norm.weight");
-    L.wq_b      = load_fp8(mtl, repo, p + "attn.wq_b");
-    L.wkv       = load_fp8(mtl, repo, p + "attn.wkv");
+    L.wq_b      = load_fp8(mtl, repo, p + "attn.wq_b", quant_dense);
+    L.wkv       = load_fp8(mtl, repo, p + "attn.wkv", quant_dense);
     L.kv_norm   = load_buf(mtl, repo, p + "attn.kv_norm.weight");
-    L.wo_a      = load_fp8(mtl, repo, p + "attn.wo_a");
-    L.wo_b      = load_fp8(mtl, repo, p + "attn.wo_b");
+    L.wo_a      = load_fp8(mtl, repo, p + "attn.wo_a", quant_dense);
+    L.wo_b      = load_fp8(mtl, repo, p + "attn.wo_b", quant_dense);
 
     L.gate_w    = load_buf(mtl, repo, p + "ffn.gate.weight");
     L.gate_bias = load_buf(mtl, repo, p + "ffn.gate.bias");
-    L.shared_w1 = load_fp8(mtl, repo, p + "ffn.shared_experts.w1");
-    L.shared_w2 = load_fp8(mtl, repo, p + "ffn.shared_experts.w2");
-    L.shared_w3 = load_fp8(mtl, repo, p + "ffn.shared_experts.w3");
+    L.shared_w1 = load_fp8(mtl, repo, p + "ffn.shared_experts.w1", quant_dense);
+    L.shared_w2 = load_fp8(mtl, repo, p + "ffn.shared_experts.w2", quant_dense);
+    L.shared_w3 = load_fp8(mtl, repo, p + "ffn.shared_experts.w3", quant_dense);
 
     const uint32_t E = L.n_routed_experts;
     const size_t w13_e = size_t(2304) * 2560;
@@ -266,24 +311,68 @@ static void load_layer_common(MetalCtx& mtl, const SafetensorsRepo& repo,
         }
         for (auto& th : threads) th.join();
 
-        L.exp_w1 = mtl.alloc_private_ro(E * w13_e);
-        L.exp_s1 = mtl.alloc_private_ro(E * s13_e);
-        L.exp_w3 = mtl.alloc_private_ro(E * w13_e);
-        L.exp_s3 = mtl.alloc_private_ro(E * s13_e);
-        L.exp_w2 = mtl.alloc_private_ro(E * w2_e);
-        L.exp_s2 = mtl.alloc_private_ro(E * s2_e);
+        if (moe_quant_mode == 0u) {
+            L.exp_w1 = mtl.alloc_private_ro(E * w13_e);
+            L.exp_s1 = mtl.alloc_private_ro(E * s13_e);
+            L.exp_w3 = mtl.alloc_private_ro(E * w13_e);
+            L.exp_s3 = mtl.alloc_private_ro(E * s13_e);
+            L.exp_w2 = mtl.alloc_private_ro(E * w2_e);
+            L.exp_s2 = mtl.alloc_private_ro(E * s2_e);
 
-        id<MTLCommandBuffer> cb = [mtl.queue commandBuffer];
-        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
-        [bl copyFromBuffer:stg_w1 sourceOffset:0 toBuffer:L.exp_w1 destinationOffset:0 size:E * w13_e];
-        [bl copyFromBuffer:stg_s1 sourceOffset:0 toBuffer:L.exp_s1 destinationOffset:0 size:E * s13_e];
-        [bl copyFromBuffer:stg_w3 sourceOffset:0 toBuffer:L.exp_w3 destinationOffset:0 size:E * w13_e];
-        [bl copyFromBuffer:stg_s3 sourceOffset:0 toBuffer:L.exp_s3 destinationOffset:0 size:E * s13_e];
-        [bl copyFromBuffer:stg_w2 sourceOffset:0 toBuffer:L.exp_w2 destinationOffset:0 size:E * w2_e];
-        [bl copyFromBuffer:stg_s2 sourceOffset:0 toBuffer:L.exp_s2 destinationOffset:0 size:E * s2_e];
-        [bl endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
+            id<MTLCommandBuffer> cb = [mtl.queue commandBuffer];
+            id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+            [bl copyFromBuffer:stg_w1 sourceOffset:0 toBuffer:L.exp_w1 destinationOffset:0 size:E * w13_e];
+            [bl copyFromBuffer:stg_s1 sourceOffset:0 toBuffer:L.exp_s1 destinationOffset:0 size:E * s13_e];
+            [bl copyFromBuffer:stg_w3 sourceOffset:0 toBuffer:L.exp_w3 destinationOffset:0 size:E * w13_e];
+            [bl copyFromBuffer:stg_s3 sourceOffset:0 toBuffer:L.exp_s3 destinationOffset:0 size:E * s13_e];
+            [bl copyFromBuffer:stg_w2 sourceOffset:0 toBuffer:L.exp_w2 destinationOffset:0 size:E * w2_e];
+            [bl copyFromBuffer:stg_s2 sourceOffset:0 toBuffer:L.exp_s2 destinationOffset:0 size:E * s2_e];
+            [bl endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+        } else {
+            // On-GPU load-time H32 + Lloyd-Max QH2 (2.50 bpw) / QH3 (3.50 bpw) MoE quantization!
+            // Staging buffers stay non-resident and are released at @autoreleasepool exit.
+            const size_t qh2_w13_e = size_t(2304) * (5120 / 4);     // 2 bits/weight
+            const size_t qh_s13_e  = size_t(2304) * (5120 / 32) * 2; // FP16 scale per 32
+            const size_t qh_w2_e   = (moe_quant_mode == 1u)
+                ? (size_t(5120) * (2304 / 8) * 3)   // QH3: 3 bytes per 8 weights
+                : (size_t(5120) * (2304 / 4));      // QH2: 2 bits/weight
+            const size_t qh_s2_e   = size_t(5120) * (2304 / 32) * 2;
+
+            L.exp_w1 = mtl.alloc_private_ro(E * qh2_w13_e);
+            L.exp_s1 = mtl.alloc_private_ro(E * qh_s13_e);
+            L.exp_w3 = mtl.alloc_private_ro(E * qh2_w13_e);
+            L.exp_s3 = mtl.alloc_private_ro(E * qh_s13_e);
+            L.exp_w2 = mtl.alloc_private_ro(E * qh_w2_e);
+            L.exp_s2 = mtl.alloc_private_ro(E * qh_s2_e);
+
+            id<MTLCommandBuffer> cb = [mtl.queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+
+            MoeParams QP13{E, 2304, 5120, 0, 0, 0.0f};
+            mtl.set_pso(enc, PSO_quantize_mxfp4_to_qh2);
+            mtl.set_buf(enc, stg_w1, 0, 0); mtl.set_buf(enc, stg_s1, 0, 1);
+            mtl.set_buf(enc, L.exp_w1, 0, 2); mtl.set_buf(enc, L.exp_s1, 0, 3);
+            mtl.set_bytes(enc, &QP13, sizeof(QP13), 4);
+            mtl.disp_tg(enc, MTLSizeMake(5120 / 32, 2304, E), MTLSizeMake(32, 1, 1));
+
+            mtl.set_buf(enc, stg_w3, 0, 0); mtl.set_buf(enc, stg_s3, 0, 1);
+            mtl.set_buf(enc, L.exp_w3, 0, 2); mtl.set_buf(enc, L.exp_s3, 0, 3);
+            mtl.set_bytes(enc, &QP13, sizeof(QP13), 4);
+            mtl.disp_tg(enc, MTLSizeMake(5120 / 32, 2304, E), MTLSizeMake(32, 1, 1));
+
+            MoeParams QP2{E, 5120, 2304, 0, 0, 0.0f};
+            mtl.set_pso(enc, (moe_quant_mode == 1u) ? PSO_quantize_mxfp4_to_qh3 : PSO_quantize_mxfp4_to_qh2);
+            mtl.set_buf(enc, stg_w2, 0, 0); mtl.set_buf(enc, stg_s2, 0, 1);
+            mtl.set_buf(enc, L.exp_w2, 0, 2); mtl.set_buf(enc, L.exp_s2, 0, 3);
+            mtl.set_bytes(enc, &QP2, sizeof(QP2), 4);
+            mtl.disp_tg(enc, MTLSizeMake(2304 / 32, 5120, E), MTLSizeMake(32, 1, 1));
+
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+        }
     }
 }
 
@@ -295,6 +384,10 @@ public:
     uint32_t max_chunk = 2048;
     bool exact_mode = true;
     bool enable_profile = false;
+    bool quant_dense = false;
+    uint32_t moe_quant_mode = 0; // 0=MXFP4, 1=QH25, 2=QH2
+    float swift_thresh = 0.0f;
+    bool head_is_qh4 = false;
     bool has_mtp = false;
     bool mtp_main_x_ready = false;
 
@@ -304,7 +397,7 @@ public:
     DsxProfile last_profile{};
 
     id<MTLBuffer> freqs_swa = nil, freqs_comp = nil;
-    id<MTLBuffer> embed_w = nil, norm_w = nil, head_w = nil;
+    id<MTLBuffer> embed_w = nil, norm_w = nil, head_w = nil, head_s = nil;
     std::vector<LayerWeights> layers;
     std::vector<LayerKVCache> kv_caches;
 
@@ -312,7 +405,7 @@ public:
     FP8Weight mtp_main_proj;
     id<MTLBuffer> mtp_main_norm = nil, mtp_out_norm = nil;
     id<MTLBuffer> mtp_markov_embed = nil, mtp_markov_head = nil, mtp_conf_proj = nil;
-    id<MTLBuffer> head_w_short = nil, mtp_markov_head_short = nil, b_short_map = nil;
+    id<MTLBuffer> head_w_short = nil, head_s_short = nil, mtp_markov_head_short = nil, b_short_map = nil;
     uint32_t shortlist_size = 0;
     std::vector<LayerWeights> mtp_layers;
     std::vector<LayerKVCache> mtp_kv_caches;
@@ -335,6 +428,7 @@ public:
     id<MTLBuffer> b_moe_ind_w13 = nil, b_moe_ind_w2 = nil, b_moe_sorted_out = nil, b_moe_dedup = nil;
     id<MTLBuffer> b_r2_snap_kv[3] = {nil, nil, nil}, b_r2_snap_gt[3] = {nil, nil, nil};
     id<MTLBuffer> b_sh_mid = nil, b_sh_out = nil;
+    id<MTLBuffer> b_h32_tmp = nil, b_h32_sh = nil;
     id<MTLBuffer> b_main_hidden = nil, b_mtp_main_x = nil;
     id<MTLBuffer> b_logits = nil, b_logits_mtp = nil;
     id<MTLBuffer> b_argmax = nil, b_tg_vals = nil, b_tg_idxs = nil, b_conf = nil, b_dummy = nil;
@@ -354,6 +448,17 @@ public:
         max_chunk      = cfg.max_chunk > 0 ? cfg.max_chunk : 2048u;
         exact_mode     = cfg.exact_mode;
         enable_profile = cfg.enable_profile;
+        quant_dense    = cfg.quant_dense;
+        moe_quant_mode = cfg.moe_quant_mode;
+        swift_thresh   = cfg.swift_thresh;
+        head_is_qh4    = cfg.quant_dense;
+
+        if (quant_dense || moe_quant_mode > 0u || swift_thresh > 0.0f) {
+            const char* mstr = (moe_quant_mode == 2u) ? "QH2 (2.50bpw)" :
+                               ((moe_quant_mode == 1u) ? "QH25 (w13=2.50bpw, w2=3.50bpw)" : "MXFP4 (4.25bpw)");
+            std::fprintf(stderr, "[engine] Turbo config: dense=%s | moe=%s | swift_thresh=%.2f\n",
+                         quant_dense ? "QH4 (4.50bpw)" : "FP8/BF16 lossless", mstr, swift_thresh);
+        }
 
         std::string shader_dir = cfg.shader_dir ? cfg.shader_dir : "shaders";
         std::string cache_dir  = cfg.cache_dir ? cfg.cache_dir : "";
@@ -370,7 +475,6 @@ public:
 
         embed_w = load_buf(mtl, repo, "embed.weight");
         norm_w  = load_buf(mtl, repo, "norm.weight");
-        head_w  = load_buf(mtl, repo, "head.weight");
 
         int load_layers = NUM_LAYERS;
         if (const char* env_l = std::getenv("DSX_MAX_LAYERS")) {
@@ -391,7 +495,7 @@ public:
             L.topk_experts     = 6;
 
             std::string p = "layers." + std::to_string(i) + ".";
-            load_layer_common(mtl, repo, p, L);
+            load_layer_common(mtl, repo, p, L, quant_dense, moe_quant_mode);
             if (L.is_kv_source) {
                 L.comp_wkv  = load_buf(mtl, repo, p + "attn.compressor.wkv.weight");
                 L.comp_norm = load_buf(mtl, repo, p + "attn.compressor.norm.weight");
@@ -400,11 +504,11 @@ public:
                 L.idx_k_norm = load_buf(mtl, repo, p + "attn.indexer.k_norm.weight");
             }
             if (L.is_index_source) {
-                L.idx_wq_b         = load_fp8(mtl, repo, p + "attn.indexer.wq_b");
+                L.idx_wq_b         = load_fp8(mtl, repo, p + "attn.indexer.wq_b", quant_dense);
                 L.idx_weights_proj = load_buf(mtl, repo, p + "attn.indexer.weights_proj.weight");
             }
             if (L.engram_slot >= 0) {
-                L.eng_wkv      = load_fp8(mtl, repo, p + "engram.wkv");
+                L.eng_wkv      = load_fp8(mtl, repo, p + "engram.wkv", quant_dense);
                 L.eng_q_weight = load_buf(mtl, repo, p + "engram.q_weight");
                 L.eng_k_weight = load_buf(mtl, repo, p + "engram.k_weight");
             }
@@ -420,14 +524,14 @@ public:
                     C.comp_sc_st = mtl.alloc_shared(512ULL * 4ULL);
                 }
             }
-            if ((i + 1) % 8 == 0 || i + 1 == NUM_LAYERS) {
+            if ((i + 1) % 8 == 0 || i + 1 == load_layers) {
                 double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                std::fprintf(stderr, "[engine] Loaded %d/%d layers (%.1fs)\n", i + 1, NUM_LAYERS, s);
+                std::fprintf(stderr, "[engine] Loaded %d/%d layers (%.1fs)\n", i + 1, load_layers, s);
             }
         }
 
         if (cfg.enable_dspark && num_layers_loaded == NUM_LAYERS && repo.tensors.count("mtp.0.main_proj.weight")) {
-            mtp_main_proj    = load_fp8(mtl, repo, "mtp.0.main_proj");
+            mtp_main_proj    = load_fp8(mtl, repo, "mtp.0.main_proj", quant_dense);
             mtp_main_norm    = load_buf(mtl, repo, "mtp.0.main_norm.weight");
             mtp_out_norm     = load_buf(mtl, repo, "mtp.2.norm.weight");
             mtp_markov_embed = load_buf(mtl, repo, "mtp.2.markov_head.embed.weight");
@@ -441,11 +545,19 @@ public:
                 ML.compress_ratio = 0;
                 ML.n_routed_experts = 128;
                 ML.topk_experts = 3;
-                load_layer_common(mtl, repo, "mtp." + std::to_string(s) + ".", ML);
+                // Quantize MTP dense to QH4 when quant_dense, keep tiny 1.2 GB MTP MoE in exact MXFP4 for max draft acceptance!
+                load_layer_common(mtl, repo, "mtp." + std::to_string(s) + ".", ML, quant_dense, 0u);
                 mtp_kv_caches[s].win_kv = mtl.alloc_shared(128ULL * 512ULL * 2ULL);
             }
             has_mtp = true;
-            if (cfg.shortlist_ids && cfg.shortlist_len > 0) {
+            double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::fprintf(stderr, "[engine] Loaded 3 DSpark MTP draft layers (total %.1fs)\n", s);
+        }
+
+        // Load LM head (and optional DSpark shortlist) in lossless BF16 or QH4 (4.50 bpw)
+        if (!head_is_qh4) {
+            head_w = load_buf(mtl, repo, "head.weight");
+            if (has_mtp && cfg.shortlist_ids && cfg.shortlist_len > 0) {
                 std::vector<int32_t> sids(cfg.shortlist_ids, cfg.shortlist_ids + cfg.shortlist_len);
                 while (sids.size() % 128u != 0u) sids.push_back(0);
                 shortlist_size = uint32_t(sids.size());
@@ -470,8 +582,64 @@ public:
                 [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
                 std::fprintf(stderr, "[engine] Built BF16 draft shortlist: %u / 129280 rows\n", shortlist_size);
             }
-            double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            std::fprintf(stderr, "[engine] Loaded 3 DSpark MTP draft layers (total %.1fs)\n", s);
+        } else {
+            @autoreleasepool {
+                auto it = repo.tensors.find("head.weight");
+                if (it == repo.tensors.end()) {
+                    std::fprintf(stderr, "[engine] Missing tensor: head.weight\n");
+                    std::abort();
+                }
+                id<MTLBuffer> stg_head = mtl.alloc_staging(it->second.nbytes);
+                if (!repo.read_tensor("head.weight", [stg_head contents], it->second.nbytes)) {
+                    std::fprintf(stderr, "[engine] Failed reading head.weight\n");
+                    std::abort();
+                }
+                head_w = mtl.alloc_private_ro(129280ULL * (5120ULL / 2ULL));
+                head_s = mtl.alloc_private_ro(129280ULL * (5120ULL / 32ULL) * 2ULL);
+                {
+                    GemmParams QP{1u, 129280u, 5120u};
+                    id<MTLCommandBuffer> cb = [mtl.queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    mtl.set_pso(enc, PSO_quantize_bf16_to_qh4);
+                    mtl.set_buf(enc, stg_head, 0, 0); mtl.set_buf(enc, head_w, 0, 1);
+                    mtl.set_buf(enc, head_s, 0, 2);   mtl.set_bytes(enc, &QP, sizeof(QP), 3);
+                    mtl.disp_tg(enc, MTLSizeMake(5120 / 32, 129280, 1), MTLSizeMake(32, 1, 1));
+                    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                }
+                if (has_mtp && cfg.shortlist_ids && cfg.shortlist_len > 0) {
+                    std::vector<int32_t> sids(cfg.shortlist_ids, cfg.shortlist_ids + cfg.shortlist_len);
+                    while (sids.size() % 128u != 0u) sids.push_back(0);
+                    shortlist_size = uint32_t(sids.size());
+                    id<MTLBuffer> stg_map = mtl.alloc_staging(size_t(shortlist_size) * 4u);
+                    std::memcpy([stg_map contents], sids.data(), size_t(shortlist_size) * 4u);
+                    b_short_map = mtl.upload_private_ro(stg_map, size_t(shortlist_size) * 4u);
+
+                    id<MTLBuffer> stg_short_bf16 = mtl.alloc_staging(size_t(shortlist_size) * 5120ULL * 2ULL);
+                    head_w_short          = mtl.alloc_private_ro(size_t(shortlist_size) * (5120ULL / 2ULL));
+                    head_s_short          = mtl.alloc_private_ro(size_t(shortlist_size) * (5120ULL / 32ULL) * 2ULL);
+                    mtp_markov_head_short = mtl.alloc_private_ro(size_t(shortlist_size) * 256ULL * 2ULL);
+
+                    id<MTLCommandBuffer> cb = [mtl.queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    mtl.set_pso(enc, PSO_gather_bf16_rows);
+                    GatherParams GP1{shortlist_size, 5120};
+                    mtl.set_buf(enc, stg_head, 0, 0); mtl.set_buf(enc, b_short_map, 0, 1);
+                    mtl.set_buf(enc, stg_short_bf16, 0, 2); mtl.set_bytes(enc, &GP1, sizeof(GP1), 3);
+                    mtl.disp_th(enc, MTLSizeMake(5120 / 4, shortlist_size, 1), MTLSizeMake(256, 1, 1));
+                    GatherParams GP2{shortlist_size, 256};
+                    mtl.set_buf(enc, mtp_markov_head, 0, 0); mtl.set_buf(enc, b_short_map, 0, 1);
+                    mtl.set_buf(enc, mtp_markov_head_short, 0, 2); mtl.set_bytes(enc, &GP2, sizeof(GP2), 3);
+                    mtl.disp_th(enc, MTLSizeMake(256 / 4, shortlist_size, 1), MTLSizeMake(64, 1, 1));
+
+                    GemmParams QPs{1u, shortlist_size, 5120u};
+                    mtl.set_pso(enc, PSO_quantize_bf16_to_qh4);
+                    mtl.set_buf(enc, stg_short_bf16, 0, 0); mtl.set_buf(enc, head_w_short, 0, 1);
+                    mtl.set_buf(enc, head_s_short, 0, 2);   mtl.set_bytes(enc, &QPs, sizeof(QPs), 3);
+                    mtl.disp_tg(enc, MTLSizeMake(5120 / 32, shortlist_size, 1), MTLSizeMake(32, 1, 1));
+                    [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                    std::fprintf(stderr, "[engine] Built QH4 draft shortlist: %u / 129280 rows\n", shortlist_size);
+                }
+            }
         }
 
         const uint32_t MC = max_chunk;
@@ -531,6 +699,10 @@ public:
         }
         b_sh_mid      = mtl.alloc_private_rw(size_t(MC) * 2304 * 2);
         b_sh_out      = mtl.alloc_private_rw(size_t(MC) * 5120 * 2);
+        if (quant_dense || moe_quant_mode > 0u) {
+            b_h32_tmp = mtl.alloc_private_rw(size_t(MC) * 32768 * 2);
+            b_h32_sh  = mtl.alloc_private_rw(size_t(MC) * 2304 * 2);
+        }
         b_main_hidden = mtl.alloc_private_rw(size_t(MC) * 15360 * 2);
         b_mtp_main_x  = mtl.alloc_private_rw(size_t(MC) * 5120 * 2);
         b_logits      = mtl.alloc_shared(12ULL * 129280ULL * 4);
@@ -583,29 +755,43 @@ public:
         }
     }
 
+    inline void encode_hadamard32(id<MTLComputeCommandEncoder> enc,
+                                  id<MTLBuffer> X, id<MTLBuffer> Out, uint32_t M, uint32_t K, size_t x_off = 0) {
+        GemmParams P{M, 0u, K};
+        mtl.set_pso(enc, PSO_hadamard32_bf16);
+        mtl.set_buf(enc, X, x_off, 0); mtl.set_buf(enc, Out, 0, 1);
+        mtl.set_bytes(enc, &P, sizeof(P), 2);
+        mtl.disp_tg(enc, MTLSizeMake(K / 32u, M, 1), MTLSizeMake(32, 1, 1));
+    }
+
     inline void encode_fp8_linear(id<MTLComputeCommandEncoder> enc,
                                   id<MTLBuffer> X, const FP8Weight& W, id<MTLBuffer> Y, uint32_t M, size_t x_off = 0) {
         GemmParams P{M, W.N, W.K};
         if (M >= 1 && M <= 12) {
-            static const PsoId k[13] = {
+            static const PsoId k_fp8[13] = {
                 PSO_COUNT, PSO_fp8_gemv_m1, PSO_fp8_gemv_m2, PSO_fp8_gemv_m3, PSO_fp8_gemv_m4,
                 PSO_fp8_gemv_m5, PSO_fp8_gemv_m6, PSO_fp8_gemv_m7, PSO_fp8_gemv_m8,
                 PSO_fp8_gemv_m9, PSO_fp8_gemv_m10, PSO_fp8_gemv_m11, PSO_fp8_gemv_m12
             };
-            mtl.set_pso(enc, k[M]);
+            static const PsoId k_qh4[13] = {
+                PSO_COUNT, PSO_qh4_gemv_m1, PSO_qh4_gemv_m2, PSO_qh4_gemv_m3, PSO_qh4_gemv_m4,
+                PSO_qh4_gemv_m5, PSO_qh4_gemv_m6, PSO_qh4_gemv_m7, PSO_qh4_gemv_m8,
+                PSO_qh4_gemv_m9, PSO_qh4_gemv_m10, PSO_qh4_gemv_m11, PSO_qh4_gemv_m12
+            };
+            mtl.set_pso(enc, W.is_qh4 ? k_qh4[M] : k_fp8[M]);
             mtl.set_buf(enc, X, x_off, 0); mtl.set_buf(enc, W.w, 0, 1);
             mtl.set_buf(enc, W.s, 0, 2);   mtl.set_buf(enc, Y, 0, 3);
             mtl.set_bytes(enc, &P, sizeof(P), 4);
             uint32_t gx = (M <= 5) ? ((W.N + 7u) / 8u) : ((W.N + 3u) / 4u);
             mtl.disp_tg(enc, MTLSizeMake(gx, 1, 1), MTLSizeMake(128, 1, 1));
         } else if (W.N >= 1280 && M >= 64) {
-            mtl.set_pso(enc, PSO_fp8_gemm_prefill_nax_64x128);
+            mtl.set_pso(enc, W.is_qh4 ? PSO_qh4_gemm_prefill_nax_64x128 : PSO_fp8_gemm_prefill_nax_64x128);
             mtl.set_buf(enc, X, x_off, 0); mtl.set_buf(enc, W.w, 0, 1);
             mtl.set_buf(enc, W.s, 0, 2);   mtl.set_buf(enc, Y, 0, 3);
             mtl.set_bytes(enc, &P, sizeof(P), 4);
             mtl.disp_tg(enc, MTLSizeMake((W.N + 127u) / 128u, (M + 63u) / 64u, 1), MTLSizeMake(256, 1, 1));
         } else {
-            mtl.set_pso(enc, PSO_fp8_gemm_prefill_nax_64x64);
+            mtl.set_pso(enc, W.is_qh4 ? PSO_qh4_gemm_prefill_nax_64x64 : PSO_fp8_gemm_prefill_nax_64x64);
             mtl.set_buf(enc, X, x_off, 0); mtl.set_buf(enc, W.w, 0, 1);
             mtl.set_buf(enc, W.s, 0, 2);   mtl.set_buf(enc, Y, 0, 3);
             mtl.set_bytes(enc, &P, sizeof(P), 4);
@@ -617,19 +803,24 @@ public:
                             id<MTLBuffer> O, const FP8Weight& W, id<MTLBuffer> Y, uint32_t M) {
         GroupParams GP{M, 8, 1024, 4096};
         if (M >= 1 && M <= 12) {
-            static const PsoId k[13] = {
+            static const PsoId k_fp8[13] = {
                 PSO_COUNT, PSO_wo_a_fp8_m1, PSO_wo_a_fp8_m2, PSO_wo_a_fp8_m3, PSO_wo_a_fp8_m4,
                 PSO_wo_a_fp8_m5, PSO_wo_a_fp8_m6, PSO_wo_a_fp8_m7, PSO_wo_a_fp8_m8,
                 PSO_wo_a_fp8_m9, PSO_wo_a_fp8_m10, PSO_wo_a_fp8_m11, PSO_wo_a_fp8_m12
             };
-            mtl.set_pso(enc, k[M]);
+            static const PsoId k_qh4[13] = {
+                PSO_COUNT, PSO_qh4_wo_a_m1, PSO_qh4_wo_a_m2, PSO_qh4_wo_a_m3, PSO_qh4_wo_a_m4,
+                PSO_qh4_wo_a_m5, PSO_qh4_wo_a_m6, PSO_qh4_wo_a_m7, PSO_qh4_wo_a_m8,
+                PSO_qh4_wo_a_m9, PSO_qh4_wo_a_m10, PSO_qh4_wo_a_m11, PSO_qh4_wo_a_m12
+            };
+            mtl.set_pso(enc, W.is_qh4 ? k_qh4[M] : k_fp8[M]);
             mtl.set_buf(enc, O, 0, 0); mtl.set_buf(enc, W.w, 0, 1);
             mtl.set_buf(enc, W.s, 0, 2); mtl.set_buf(enc, Y, 0, 3);
             mtl.set_bytes(enc, &GP, sizeof(GP), 4);
             uint32_t gx = (M <= 5) ? (1024u / 8u) : (1024u / 4u);
             mtl.disp_tg(enc, MTLSizeMake(gx, 8, 1), MTLSizeMake(128, 1, 1));
         } else {
-            mtl.set_pso(enc, PSO_wo_a_fp8_prefill_nax);
+            mtl.set_pso(enc, W.is_qh4 ? PSO_qh4_wo_a_prefill_nax : PSO_wo_a_fp8_prefill_nax);
             mtl.set_buf(enc, O, 0, 0); mtl.set_buf(enc, W.w, 0, 1);
             mtl.set_buf(enc, W.s, 0, 2); mtl.set_buf(enc, Y, 0, 3);
             mtl.set_bytes(enc, &GP, sizeof(GP), 4);
@@ -640,13 +831,19 @@ public:
     inline void encode_shared_w13(id<MTLComputeCommandEncoder> enc,
                                   id<MTLBuffer> X, const LayerWeights& L, id<MTLBuffer> Out, uint32_t M) {
         MoeParams MP{M, 2304, 5120, 1, M, 10.0f};
+        const bool qh4 = L.shared_w1.is_qh4;
         if (M >= 1 && M <= 12) {
-            static const PsoId k[13] = {
+            static const PsoId k_fp8[13] = {
                 PSO_COUNT, PSO_shared_w13_m1, PSO_shared_w13_m2, PSO_shared_w13_m3, PSO_shared_w13_m4,
                 PSO_shared_w13_m5, PSO_shared_w13_m6, PSO_shared_w13_m7, PSO_shared_w13_m8,
                 PSO_shared_w13_m9, PSO_shared_w13_m10, PSO_shared_w13_m11, PSO_shared_w13_m12
             };
-            mtl.set_pso(enc, k[M]);
+            static const PsoId k_qh4[13] = {
+                PSO_COUNT, PSO_qh4_shared_w13_m1, PSO_qh4_shared_w13_m2, PSO_qh4_shared_w13_m3, PSO_qh4_shared_w13_m4,
+                PSO_qh4_shared_w13_m5, PSO_qh4_shared_w13_m6, PSO_qh4_shared_w13_m7, PSO_qh4_shared_w13_m8,
+                PSO_qh4_shared_w13_m9, PSO_qh4_shared_w13_m10, PSO_qh4_shared_w13_m11, PSO_qh4_shared_w13_m12
+            };
+            mtl.set_pso(enc, qh4 ? k_qh4[M] : k_fp8[M]);
             mtl.set_buf(enc, X, 0, 0);
             mtl.set_buf(enc, L.shared_w1.w, 0, 1); mtl.set_buf(enc, L.shared_w1.s, 0, 2);
             mtl.set_buf(enc, L.shared_w3.w, 0, 3); mtl.set_buf(enc, L.shared_w3.s, 0, 4);
@@ -654,7 +851,7 @@ public:
             uint32_t gx = (M <= 4) ? ((2304u + 7u) / 8u) : ((2304u + 3u) / 4u);
             mtl.disp_tg(enc, MTLSizeMake(gx, 1, 1), MTLSizeMake(128, 1, 1));
         } else {
-            mtl.set_pso(enc, PSO_shared_w13_swiglu_prefill_nax);
+            mtl.set_pso(enc, qh4 ? PSO_qh4_shared_w13_prefill_nax : PSO_shared_w13_swiglu_prefill_nax);
             mtl.set_buf(enc, X, 0, 0);
             mtl.set_buf(enc, L.shared_w1.w, 0, 1); mtl.set_buf(enc, L.shared_w1.s, 0, 2);
             mtl.set_buf(enc, L.shared_w3.w, 0, 3); mtl.set_buf(enc, L.shared_w3.s, 0, 4);
@@ -719,7 +916,10 @@ public:
 
     void encode_moe_ffn(id<MTLComputeCommandEncoder> enc, const LayerWeights& L,
                         id<MTLBuffer> cur_h, id<MTLBuffer> nxt_pre, uint32_t M) {
-        MoeGateParams MGP{M, L.n_routed_experts, 5120, L.topk_experts, 1.5f};
+        const float sw = (M <= 12u && L.topk_experts == 6u) ? swift_thresh : 0.0f;
+        MoeGateParams MGP{M, L.n_routed_experts, 5120, L.topk_experts, 1.5f, sw};
+        const uint32_t mq = L.moe_quant_mode;
+        // Note: caller's hc_post_rms_pre_norm_h32 already produced b_h32_tmp = H32(b_x)!
 
         // WAVE A (concurrent): hc_ffn_dots + moe_gate_scores + shared_w13
         encode_hc_dots(enc, cur_h, L.hc_ffn_fn, M);
@@ -735,7 +935,7 @@ public:
             mtl.set_buf(enc, b_gate_scores, 0, 2); mtl.set_bytes(enc, &GP, sizeof(GP), 3);
             mtl.disp_tg(enc, MTLSizeMake((L.n_routed_experts + 63u) / 64u, (M + 63u) / 64u, 1), MTLSizeMake(128, 1, 1));
         }
-        encode_shared_w13(enc, b_x, L, b_sh_mid, M);
+        encode_shared_w13(enc, L.shared_w1.is_qh4 ? b_h32_tmp : b_x, L, b_sh_mid, M);
         mtl.barrier(enc);
 
         const uint32_t npairs = M * L.topk_experts;
@@ -746,23 +946,31 @@ public:
             mtl.set_buf(enc, b_pair_tok, 0, 2); mtl.set_buf(enc, b_pair_exp, 0, 3);
             mtl.set_buf(enc, b_pair_w, 0, 4); mtl.set_bytes(enc, &MGP, sizeof(MGP), 5);
             mtl.disp_tg(enc, MTLSizeMake(1, 1, 1), MTLSizeMake(32, 1, 1));
-            encode_fp8_linear(enc, b_sh_mid, L.shared_w2, b_sh_out, M);
+            if (L.shared_w2.is_qh4) encode_hadamard32(enc, b_sh_mid, b_h32_sh, M, 2304u);
+            else                    encode_fp8_linear(enc, b_sh_mid, L.shared_w2, b_sh_out, M);
             mtl.barrier(enc);
 
             MoeParams MP13{M, 2304, 5120, L.topk_experts, npairs, 10.0f};
-            mtl.set_pso(enc, PSO_mxfp4_moe_w13_swiglu_m1);
-            mtl.set_buf(enc, b_x, 0, 0);
+            mtl.set_pso(enc, (mq > 0u) ? PSO_qh2_moe_w13_swiglu_m1 : PSO_mxfp4_moe_w13_swiglu_m1);
+            mtl.set_buf(enc, (mq > 0u) ? b_h32_tmp : b_x, 0, 0);
             mtl.set_buf(enc, L.exp_w1, 0, 1); mtl.set_buf(enc, L.exp_s1, 0, 2);
             mtl.set_buf(enc, L.exp_w3, 0, 3); mtl.set_buf(enc, L.exp_s3, 0, 4);
             mtl.set_buf(enc, b_pair_tok, 0, 5); mtl.set_buf(enc, b_pair_exp, 0, 6);
             mtl.set_buf(enc, b_pair_w, 0, 7); mtl.set_buf(enc, b_moe_mid, 0, 8);
             mtl.set_bytes(enc, &MP13, sizeof(MP13), 9);
             mtl.disp_tg(enc, MTLSizeMake((2304u + 7u) / 8u, npairs, 1), MTLSizeMake(128, 1, 1));
+            if (L.shared_w2.is_qh4) encode_fp8_linear(enc, b_h32_sh, L.shared_w2, b_sh_out, M);
             mtl.barrier(enc);
 
+            if (mq > 0u) {
+                encode_hadamard32(enc, b_moe_mid, b_h32_tmp, npairs, 2304u);
+                mtl.barrier(enc);
+            }
             MoeParams MP2{M, 5120, 2304, L.topk_experts, npairs, 10.0f};
-            mtl.set_pso(enc, PSO_mxfp4_moe_w2_reduce_add_shared_m1);
-            mtl.set_buf(enc, b_moe_mid, 0, 0);
+            PsoId w2_pso = (mq == 2u) ? PSO_qh2_moe_w2_reduce_add_shared_m1 :
+                           ((mq == 1u) ? PSO_qh3_moe_w2_reduce_add_shared_m1 : PSO_mxfp4_moe_w2_reduce_add_shared_m1);
+            mtl.set_pso(enc, w2_pso);
+            mtl.set_buf(enc, (mq > 0u) ? b_h32_tmp : b_moe_mid, 0, 0);
             mtl.set_buf(enc, L.exp_w2, 0, 1); mtl.set_buf(enc, L.exp_s2, 0, 2);
             mtl.set_buf(enc, b_pair_exp, 0, 3); mtl.set_buf(enc, b_sh_out, 0, 4);
             mtl.set_buf(enc, b_sub_out, 0, 5); mtl.set_bytes(enc, &MP2, sizeof(MP2), 6);
@@ -774,23 +982,32 @@ public:
             mtl.set_buf(enc, b_moe_dedup, 0, 2);
             mtl.set_buf(enc, b_moe_ind_w13, 0, 3); mtl.set_buf(enc, b_moe_ind_w2, 0, 4);
             mtl.set_bytes(enc, &MGP, sizeof(MGP), 5);
+            mtl.set_buf(enc, b_pair_tok, 0, 6);
             mtl.disp_tg(enc, MTLSizeMake(1, 1, 1), MTLSizeMake(M * 32u, 1, 1));
-            encode_fp8_linear(enc, b_sh_mid, L.shared_w2, b_sh_out, M);
+            if (L.shared_w2.is_qh4) encode_hadamard32(enc, b_sh_mid, b_h32_sh, M, 2304u);
+            else                    encode_fp8_linear(enc, b_sh_mid, L.shared_w2, b_sh_out, M);
             mtl.barrier(enc);
 
             MoeParams MP13{M, 2304, 5120, L.topk_experts, npairs, 10.0f};
-            mtl.set_pso(enc, PSO_mxfp4_moe_w13_dedup);
-            mtl.set_buf(enc, b_x, 0, 0);
+            mtl.set_pso(enc, (mq > 0u) ? PSO_qh2_moe_w13_dedup : PSO_mxfp4_moe_w13_dedup);
+            mtl.set_buf(enc, (mq > 0u) ? b_h32_tmp : b_x, 0, 0);
             mtl.set_buf(enc, L.exp_w1, 0, 1); mtl.set_buf(enc, L.exp_s1, 0, 2);
             mtl.set_buf(enc, L.exp_w3, 0, 3); mtl.set_buf(enc, L.exp_s3, 0, 4);
             mtl.set_buf(enc, b_moe_dedup, 0, 5); mtl.set_buf(enc, b_moe_mid, 0, 6);
             mtl.set_bytes(enc, &MP13, sizeof(MP13), 7);
             mtl.disp_ind(enc, b_moe_ind_w13, 0, MTLSizeMake(128, 1, 1));
+            if (L.shared_w2.is_qh4) encode_fp8_linear(enc, b_h32_sh, L.shared_w2, b_sh_out, M);
             mtl.barrier(enc);
 
+            if (mq > 0u) {
+                encode_hadamard32(enc, b_moe_mid, b_h32_tmp, npairs, 2304u);
+                mtl.barrier(enc);
+            }
             MoeParams MP2{M, 5120, 2304, L.topk_experts, npairs, 10.0f};
-            mtl.set_pso(enc, PSO_mxfp4_moe_w2_dedup);
-            mtl.set_buf(enc, b_moe_mid, 0, 0);
+            PsoId w2_pso = (mq == 2u) ? PSO_qh2_moe_w2_dedup :
+                           ((mq == 1u) ? PSO_qh3_moe_w2_dedup : PSO_mxfp4_moe_w2_dedup);
+            mtl.set_pso(enc, w2_pso);
+            mtl.set_buf(enc, (mq > 0u) ? b_h32_tmp : b_moe_mid, 0, 0);
             mtl.set_buf(enc, L.exp_w2, 0, 1); mtl.set_buf(enc, L.exp_s2, 0, 2);
             mtl.set_buf(enc, b_moe_dedup, 0, 3); mtl.set_buf(enc, b_moe_sorted_out, 0, 4);
             mtl.set_bytes(enc, &MP2, sizeof(MP2), 5);
@@ -803,7 +1020,11 @@ public:
             mtl.set_buf(enc, b_pair_tok, 0, 2); mtl.set_buf(enc, b_pair_exp, 0, 3);
             mtl.set_buf(enc, b_pair_w, 0, 4); mtl.set_bytes(enc, &MGP, sizeof(MGP), 5);
             mtl.disp_tg(enc, MTLSizeMake(M, 1, 1), MTLSizeMake(32, 1, 1));
-            encode_fp8_linear(enc, b_sh_mid, L.shared_w2, b_sh_out, M);
+            if (L.shared_w2.is_qh4) {
+                encode_hadamard32(enc, b_sh_mid, b_h32_sh, M, 2304u);
+            } else {
+                encode_fp8_linear(enc, b_sh_mid, L.shared_w2, b_sh_out, M);
+            }
             mtl.barrier(enc);
 
             MoeParams BP{M, L.n_routed_experts, 5120, L.topk_experts, npairs, 10.0f};
@@ -815,11 +1036,14 @@ public:
             mtl.set_buf(enc, b_moe_ind_w13, 0, 8);  mtl.set_buf(enc, b_moe_ind_w2, 0, 9);
             mtl.set_bytes(enc, &BP, sizeof(BP), 10);
             mtl.disp_tg(enc, MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+            if (L.shared_w2.is_qh4) {
+                encode_fp8_linear(enc, b_h32_sh, L.shared_w2, b_sh_out, M);
+            }
             mtl.barrier(enc);
 
             MoeParams MP13{M, 2304, 5120, L.topk_experts, npairs, 10.0f};
-            mtl.set_pso(enc, PSO_mxfp4_grouped_w13_swiglu_nax_32);
-            mtl.set_buf(enc, b_x, 0, 0);
+            mtl.set_pso(enc, (mq > 0u) ? PSO_qh2_grouped_w13_swiglu_nax_32 : PSO_mxfp4_grouped_w13_swiglu_nax_32);
+            mtl.set_buf(enc, (mq > 0u) ? b_h32_tmp : b_x, 0, 0);
             mtl.set_buf(enc, L.exp_w1, 0, 1); mtl.set_buf(enc, L.exp_s1, 0, 2);
             mtl.set_buf(enc, L.exp_w3, 0, 3); mtl.set_buf(enc, L.exp_s3, 0, 4);
             mtl.set_buf(enc, b_moe_sorted_tok, 0, 5); mtl.set_buf(enc, b_moe_sorted_w, 0, 6);
@@ -827,14 +1051,21 @@ public:
             mtl.set_bytes(enc, &MP13, sizeof(MP13), 9);
             mtl.disp_ind(enc, b_moe_ind_w13, 0, MTLSizeMake(128, 1, 1));
 
-            mtl.set_pso(enc, PSO_mxfp4_grouped_w13_swiglu_nax_16);
+            mtl.set_pso(enc, (mq > 0u) ? PSO_qh2_grouped_w13_swiglu_nax_16 : PSO_mxfp4_grouped_w13_swiglu_nax_16);
             mtl.set_buf(enc, b_moe_tiles, 0, 7);
             mtl.disp_ind(enc, b_moe_ind_w13, 12, MTLSizeMake(128, 1, 1));
             mtl.barrier(enc);
 
+            if (mq > 0u) {
+                encode_hadamard32(enc, b_moe_mid, b_h32_tmp, npairs, 2304u);
+                mtl.barrier(enc);
+            }
+
             MoeParams MP2{M, 5120, 2304, L.topk_experts, npairs, 10.0f};
-            mtl.set_pso(enc, PSO_mxfp4_grouped_w2_nax_32);
-            mtl.set_buf(enc, b_moe_mid, 0, 0);
+            PsoId w2_nax = (mq == 2u) ? PSO_qh2_grouped_w2_nax_32 :
+                           ((mq == 1u) ? PSO_qh3_grouped_w2_nax_32 : PSO_mxfp4_grouped_w2_nax_32);
+            mtl.set_pso(enc, w2_nax);
+            mtl.set_buf(enc, (mq > 0u) ? b_h32_tmp : b_moe_mid, 0, 0);
             mtl.set_buf(enc, L.exp_w2, 0, 1); mtl.set_buf(enc, L.exp_s2, 0, 2);
             mtl.set_buf(enc, b_moe_tiles32, 0, 3); mtl.set_buf(enc, b_moe_sorted_out, 0, 4);
             mtl.set_bytes(enc, &MP2, sizeof(MP2), 5);
@@ -1135,7 +1366,13 @@ public:
                 }
 
                 if (L.engram_slot >= 0) {
-                    encode_fp8_linear(enc, b_eng_in[L.engram_slot], L.eng_wkv, b_eng_kv, cur_M);
+                    id<MTLBuffer> eng_x = b_eng_in[L.engram_slot];
+                    if (L.eng_wkv.is_qh4) {
+                        encode_hadamard32(enc, eng_x, b_h32_tmp, cur_M, L.eng_wkv.K);
+                        mtl.barrier(enc);
+                        eng_x = b_h32_tmp;
+                    }
+                    encode_fp8_linear(enc, eng_x, L.eng_wkv, b_eng_kv, cur_M);
                     mtl.barrier(enc);
                     EngramParams EP{cur_M, 5120, 4, 1e-20f, 1e-6f};
                     mtl.set_pso(enc, PSO_engram_gate_add);
@@ -1160,10 +1397,18 @@ public:
                 if (!pre_already_ready) {
                     encode_hc_rms(enc, cur_h, cur_M);
                     NormParams NP{cur_M, 5120, 1e-20f};
-                    mtl.set_pso(enc, PSO_hc_pre_rmsnorm);
-                    mtl.set_buf(enc, cur_h, 0, 0); mtl.set_buf(enc, cur_pre, 0, 1);
-                    mtl.set_buf(enc, L.attn_norm, 0, 2); mtl.set_buf(enc, b_x, 0, 3);
-                    mtl.set_bytes(enc, &NP, sizeof(NP), 4);
+                    if (quant_dense) {
+                        mtl.set_pso(enc, PSO_hc_pre_rmsnorm_h32);
+                        mtl.set_buf(enc, cur_h, 0, 0); mtl.set_buf(enc, cur_pre, 0, 1);
+                        mtl.set_buf(enc, L.attn_norm, 0, 2); mtl.set_buf(enc, b_x, 0, 3);
+                        mtl.set_bytes(enc, &NP, sizeof(NP), 4);
+                        mtl.set_buf(enc, b_h32_tmp, 0, 5);
+                    } else {
+                        mtl.set_pso(enc, PSO_hc_pre_rmsnorm);
+                        mtl.set_buf(enc, cur_h, 0, 0); mtl.set_buf(enc, cur_pre, 0, 1);
+                        mtl.set_buf(enc, L.attn_norm, 0, 2); mtl.set_buf(enc, b_x, 0, 3);
+                        mtl.set_bytes(enc, &NP, sizeof(NP), 4);
+                    }
                     mtl.disp_tg(enc, MTLSizeMake(cur_M, 1, 1), MTLSizeMake(256, 1, 1));
                     mtl.barrier(enc);
                 }
@@ -1198,7 +1443,8 @@ public:
                     topk_comp = shared_topk_len;
                 }
 
-                // WAVE 2 (concurrent)
+                // WAVE 2 (concurrent) — b_h32_tmp already ready from fused *_h32!
+                id<MTLBuffer> x_dense = quant_dense ? b_h32_tmp : b_x;
                 bool need_win_concat = (cur_M > 1u && cur_start_pos > 0u && !(do_ced_skip && i >= 20));
                 uint32_t old_cnt = need_win_concat ? std::min(cur_start_pos, 128u) : 0u;
                 uint32_t old_start = need_win_concat ? (cur_start_pos - old_cnt) : 0u;
@@ -1210,8 +1456,8 @@ public:
                     mtl.disp_th(enc, MTLSizeMake(128, old_cnt, 1), MTLSizeMake(128, 1, 1));
                 }
                 encode_hc_dots(enc, cur_h, L.hc_attn_fn, cur_M);
-                encode_fp8_linear(enc, b_x, L.wq_a, b_qr, cur_M);
-                encode_fp8_linear(enc, b_x, L.wkv, b_kv, cur_M);
+                encode_fp8_linear(enc, x_dense, L.wq_a, b_qr, cur_M);
+                encode_fp8_linear(enc, x_dense, L.wkv, b_kv, cur_M);
                 if (do_kv_src) {
                     if (ratio == 2) {
                         encode_bf16_linear(enc, b_x, L.comp_wkv, b_comp_kv_raw, cur_M, 512, 5120, true);
@@ -1229,7 +1475,7 @@ public:
                 encode_hc_sinkhorn(enc, L.hc_attn_scale, L.hc_attn_base, nxt_pre, cur_M);
                 {
                     NormParams NP{cur_M, 1280, 1e-20f};
-                    mtl.set_pso(enc, PSO_rmsnorm_bf16);
+                    mtl.set_pso(enc, L.wq_b.is_qh4 ? PSO_rmsnorm_bf16_h32 : PSO_rmsnorm_bf16);
                     mtl.set_buf(enc, b_qr, 0, 0); mtl.set_buf(enc, L.q_norm, 0, 1);
                     mtl.set_buf(enc, b_qr_norm, 0, 2); mtl.set_bytes(enc, &NP, sizeof(NP), 3);
                     mtl.disp_tg(enc, MTLSizeMake(cur_M, 1, 1), MTLSizeMake(256, 1, 1));
@@ -1289,23 +1535,29 @@ public:
                 }
                 mtl.barrier(enc);
 
-                // WAVE 4 (concurrent): fused wq_b+RoPE (M<=12) or NAX wq_b + idx_wk + idx_wq_b
+                // WAVE 4 (concurrent): b_qr_norm already H32-transformed by rmsnorm_bf16_h32!
                 bool wqb_fused = (cur_M >= 1 && cur_M <= 12);
+                id<MTLBuffer> qr_dense = b_qr_norm;
                 if (wqb_fused) {
                     WqbRopeParams WP{cur_M, L.wq_b.N, L.wq_b.K, cur_start_pos, tree_trunk};
-                    static const PsoId wk[13] = {
+                    static const PsoId wk_fp8[13] = {
                         PSO_COUNT, PSO_wq_b_rope_m1, PSO_wq_b_rope_m2, PSO_wq_b_rope_m3, PSO_wq_b_rope_m4,
                         PSO_wq_b_rope_m5, PSO_wq_b_rope_m6, PSO_wq_b_rope_m7, PSO_wq_b_rope_m8,
                         PSO_wq_b_rope_m9, PSO_wq_b_rope_m10, PSO_wq_b_rope_m11, PSO_wq_b_rope_m12
                     };
-                    mtl.set_pso(enc, wk[cur_M]);
-                    mtl.set_buf(enc, b_qr_norm, 0, 0); mtl.set_buf(enc, L.wq_b.w, 0, 1);
+                    static const PsoId wk_qh4[13] = {
+                        PSO_COUNT, PSO_qh4_wq_b_rope_m1, PSO_qh4_wq_b_rope_m2, PSO_qh4_wq_b_rope_m3, PSO_qh4_wq_b_rope_m4,
+                        PSO_qh4_wq_b_rope_m5, PSO_qh4_wq_b_rope_m6, PSO_qh4_wq_b_rope_m7, PSO_qh4_wq_b_rope_m8,
+                        PSO_qh4_wq_b_rope_m9, PSO_qh4_wq_b_rope_m10, PSO_qh4_wq_b_rope_m11, PSO_qh4_wq_b_rope_m12
+                    };
+                    mtl.set_pso(enc, L.wq_b.is_qh4 ? wk_qh4[cur_M] : wk_fp8[cur_M]);
+                    mtl.set_buf(enc, qr_dense, 0, 0); mtl.set_buf(enc, L.wq_b.w, 0, 1);
                     mtl.set_buf(enc, L.wq_b.s, 0, 2);  mtl.set_buf(enc, freqs, 0, 3);
                     mtl.set_buf(enc, b_q, 0, 4);       mtl.set_bytes(enc, &WP, sizeof(WP), 5);
                     uint32_t gx = (L.wq_b.N + 7u) / 8u;
                     mtl.disp_tg(enc, MTLSizeMake(gx, 1, 1), MTLSizeMake(128, 1, 1));
                 } else {
-                    encode_fp8_linear(enc, b_qr_norm, L.wq_b, b_q, cur_M);
+                    encode_fp8_linear(enc, qr_dense, L.wq_b, b_q, cur_M);
                 }
                 if (is_tree) {
                     id<MTLBuffer> wsrc = need_win_concat ? b_win_concat : b_kv_norm;
@@ -1325,7 +1577,7 @@ public:
                     encode_bf16_linear(enc, alt_lat, L.idx_wk, b_tree_tmp_idx, n_alt, 128, 512, false, alt_off);
                 }
                 if (do_idx_src)
-                    encode_fp8_linear(enc, b_qr_norm, L.idx_wq_b, b_idx_q, cur_M);
+                    encode_fp8_linear(enc, qr_dense, L.idx_wq_b, b_idx_q, cur_M);
                 mtl.barrier(enc);
 
                 // WAVE 5
@@ -1507,9 +1759,17 @@ public:
                 }
 
                 sync_stage(last_profile.csa2_ms);
-                encode_wo_a(enc, b_attn_o, L.wo_a, b_wo_a, cur_M);
+                if (L.wo_a.is_qh4) {
+                    encode_hadamard32(enc, b_attn_o, b_h32_tmp, cur_M, 32768u);
+                    mtl.barrier(enc);
+                }
+                encode_wo_a(enc, L.wo_a.is_qh4 ? b_h32_tmp : b_attn_o, L.wo_a, b_wo_a, cur_M);
                 mtl.barrier(enc);
-                encode_fp8_linear(enc, b_wo_a, L.wo_b, b_sub_out, cur_M);
+                if (L.wo_b.is_qh4) {
+                    encode_hadamard32(enc, b_wo_a, b_h32_tmp, cur_M, 8192u);
+                    mtl.barrier(enc);
+                }
+                encode_fp8_linear(enc, L.wo_b.is_qh4 ? b_h32_tmp : b_wo_a, L.wo_b, b_sub_out, cur_M);
                 mtl.barrier(enc);
                 sync_stage(last_profile.attn_o_ms);
                 if (dbg && i <= 3) {
@@ -1521,15 +1781,17 @@ public:
                     std::snprintf(tb, sizeof(tb), "L%d.attn_out", i); dbg_bf16(tb, b_sub_out, size_t(cur_M) * 5120);
                 }
 
-                // Mega-fused HC post + FFN RMS + FFN pre-norm
+                // Mega-fused HC post + FFN RMS + FFN pre-norm (+ fused H32 for MoE/Shared!)
                 {
                     NormParams NP{cur_M, 5120, 1e-20f};
-                    mtl.set_pso(enc, PSO_hc_post_rms_pre_norm);
+                    bool need_ffn_h32 = (quant_dense || L.moe_quant_mode > 0u);
+                    mtl.set_pso(enc, need_ffn_h32 ? PSO_hc_post_rms_pre_norm_h32 : PSO_hc_post_rms_pre_norm);
                     mtl.set_buf(enc, b_sub_out, 0, 0); mtl.set_buf(enc, cur_h, 0, 1);
                     mtl.set_buf(enc, b_post, 0, 2);    mtl.set_buf(enc, b_comb, 0, 3);
                     mtl.set_buf(enc, nxt_pre, 0, 4);   mtl.set_buf(enc, L.ffn_norm, 0, 5);
                     mtl.set_buf(enc, nxt_h, 0, 6);     mtl.set_buf(enc, b_inv_rms, 0, 7);
                     mtl.set_buf(enc, b_x, 0, 8);       mtl.set_bytes(enc, &NP, sizeof(NP), 9);
+                    if (need_ffn_h32) mtl.set_buf(enc, b_h32_tmp, 0, 10);
                     mtl.disp_tg(enc, MTLSizeMake(cur_M, 1, 1), MTLSizeMake(256, 1, 1));
                     mtl.barrier(enc);
                 }
@@ -1555,22 +1817,25 @@ public:
                 if (fuse_next) {
                     if (fused_moe_hc) {
                         MoeHcFusedParams FP{cur_M, 5120, L.topk_experts, 1e-20f};
-                        mtl.set_pso(enc, PSO_moe_reduce_hc_post_rms_pre_norm);
+                        mtl.set_pso(enc, quant_dense ? PSO_moe_reduce_hc_post_rms_pre_norm_h32 : PSO_moe_reduce_hc_post_rms_pre_norm);
                         mtl.set_buf(enc, b_moe_sorted_out, 0, 0); mtl.set_buf(enc, b_sh_out, 0, 1);
                         mtl.set_buf(enc, cur_h, 0, 2); mtl.set_buf(enc, b_post, 0, 3);
                         mtl.set_buf(enc, b_comb, 0, 4); mtl.set_buf(enc, nxt_pre, 0, 5);
                         mtl.set_buf(enc, layers[i + 1].attn_norm, 0, 6); mtl.set_buf(enc, nxt_h, 0, 7);
                         mtl.set_buf(enc, b_inv_rms, 0, 8); mtl.set_buf(enc, b_x, 0, 9);
                         mtl.set_bytes(enc, &FP, sizeof(FP), 10);
+                        mtl.set_buf(enc, b_pair_tok, 0, 11);
+                        if (quant_dense) mtl.set_buf(enc, b_h32_tmp, 0, 12);
                         mtl.disp_tg(enc, MTLSizeMake(cur_M, 1, 1), MTLSizeMake(256, 1, 1));
                     } else {
                         NormParams NP{cur_M, 5120, 1e-20f};
-                        mtl.set_pso(enc, PSO_hc_post_rms_pre_norm);
+                        mtl.set_pso(enc, quant_dense ? PSO_hc_post_rms_pre_norm_h32 : PSO_hc_post_rms_pre_norm);
                         mtl.set_buf(enc, b_sub_out, 0, 0); mtl.set_buf(enc, cur_h, 0, 1);
                         mtl.set_buf(enc, b_post, 0, 2); mtl.set_buf(enc, b_comb, 0, 3);
                         mtl.set_buf(enc, nxt_pre, 0, 4); mtl.set_buf(enc, layers[i + 1].attn_norm, 0, 5);
                         mtl.set_buf(enc, nxt_h, 0, 6); mtl.set_buf(enc, b_inv_rms, 0, 7);
                         mtl.set_buf(enc, b_x, 0, 8); mtl.set_bytes(enc, &NP, sizeof(NP), 9);
+                        if (quant_dense) mtl.set_buf(enc, b_h32_tmp, 0, 10);
                         mtl.disp_tg(enc, MTLSizeMake(cur_M, 1, 1), MTLSizeMake(256, 1, 1));
                     }
                     mtl.barrier(enc);
@@ -1583,6 +1848,7 @@ public:
                         mtl.set_buf(enc, cur_h, 0, 2); mtl.set_buf(enc, b_post, 0, 3);
                         mtl.set_buf(enc, b_comb, 0, 4); mtl.set_buf(enc, nxt_h, 0, 5);
                         mtl.set_bytes(enc, &FP, sizeof(FP), 6);
+                        mtl.set_buf(enc, b_pair_tok, 0, 7);
                         mtl.disp_th(enc, MTLSizeMake(5120, cur_M, 1), MTLSizeMake(256, 1, 1));
                     } else {
                         NormParams NP{cur_M, 5120, 0.0f};
@@ -1601,7 +1867,13 @@ public:
             }
 
             if (!ced_encoder_only && has_mtp && seed_mtp_kv) {
-                encode_fp8_linear(enc, b_main_hidden, mtp_main_proj, b_x, cur_M);
+                id<MTLBuffer> mh_in = b_main_hidden;
+                if (mtp_main_proj.is_qh4) {
+                    encode_hadamard32(enc, b_main_hidden, b_h32_tmp, cur_M, 15360u);
+                    mtl.barrier(enc);
+                    mh_in = b_h32_tmp;
+                }
+                encode_fp8_linear(enc, mh_in, mtp_main_proj, b_x, cur_M);
                 mtl.barrier(enc);
                 NormParams NP{cur_M, 5120, 1e-20f};
                 mtl.set_pso(enc, PSO_rmsnorm_bf16);
@@ -1609,8 +1881,14 @@ public:
                 mtl.set_buf(enc, b_mtp_main_x, 0, 2); mtl.set_bytes(enc, &NP, sizeof(NP), 3);
                 mtl.disp_tg(enc, MTLSizeMake(cur_M, 1, 1), MTLSizeMake(256, 1, 1));
                 mtl.barrier(enc);
+                id<MTLBuffer> mtp_wkv_in = b_mtp_main_x;
+                if (mtp_layers[0].wkv.is_qh4) {
+                    encode_hadamard32(enc, b_mtp_main_x, b_h32_tmp, cur_M, 5120u);
+                    mtl.barrier(enc);
+                    mtp_wkv_in = b_h32_tmp;
+                }
                 for (int s = 0; s < 3; ++s) {
-                    encode_fp8_linear(enc, b_mtp_main_x, mtp_layers[s].wkv, b_kv, cur_M);
+                    encode_fp8_linear(enc, mtp_wkv_in, mtp_layers[s].wkv, b_kv, cur_M);
                     mtl.barrier(enc);
                     uint32_t ws = (cur_M > 128) ? (cur_M - 128) : 0;
                     KvFusedParams KP{cur_M, cur_start_pos, 128, ws, 1e-20f, 0};
@@ -1624,27 +1902,38 @@ public:
             }
 
             if (!ced_encoder_only) {
+                bool overlap_mtp = (has_mtp && !seed_mtp_kv && cur_M <= 12u);
+                mtp_main_x_ready = overlap_mtp;
                 NormParams NP{cur_M, 5120, 1e-20f};
-                mtl.set_pso(enc, PSO_hc_pre_rmsnorm);
+                mtl.set_pso(enc, head_is_qh4 ? PSO_hc_pre_rmsnorm_h32 : PSO_hc_pre_rmsnorm);
                 mtl.set_buf(enc, cur_h, 0, 0); mtl.set_buf(enc, cur_pre, 0, 1);
                 mtl.set_buf(enc, norm_w, 0, 2); mtl.set_buf(enc, b_x, 0, 3);
                 mtl.set_bytes(enc, &NP, sizeof(NP), 4);
+                if (head_is_qh4) mtl.set_buf(enc, b_h32_tmp, 0, 5);
                 mtl.disp_tg(enc, MTLSizeMake(cur_M, 1, 1), MTLSizeMake(256, 1, 1));
+                if (overlap_mtp && mtp_main_proj.is_qh4) {
+                    encode_hadamard32(enc, b_main_hidden, b_h32_sh, cur_M, 15360u);
+                }
                 mtl.barrier(enc);
 
-                bool overlap_mtp = (has_mtp && !seed_mtp_kv && cur_M <= 12u);
-                mtp_main_x_ready = overlap_mtp;
                 uint32_t n_log = (return_all_logits && cur_M <= 12u) ? cur_M : 1u;
                 size_t x_off = (return_all_logits && cur_M <= 12u) ? 0 : size_t(cur_M - 1) * 5120 * 2;
                 GemmParams P{n_log, 129280, 5120};
-                if (overlap_mtp) encode_fp8_linear(enc, b_main_hidden, mtp_main_proj, b_sub_out, cur_M);
+                if (overlap_mtp) encode_fp8_linear(enc, mtp_main_proj.is_qh4 ? b_h32_sh : b_main_hidden, mtp_main_proj, b_sub_out, cur_M);
 
                 if (n_log == 1u && greedy_only) {
                     uint32_t n_tgs = (129280u + 7u) / 8u;
-                    mtl.set_pso(enc, PSO_bf16_head_m1_fast_argmax);
-                    mtl.set_buf(enc, b_x, x_off, 0); mtl.set_buf(enc, head_w, 0, 1);
-                    mtl.set_buf(enc, b_tg_vals, 0, 2); mtl.set_buf(enc, b_tg_idxs, 0, 3);
-                    mtl.set_bytes(enc, &P, sizeof(P), 4);
+                    if (head_is_qh4) {
+                        mtl.set_pso(enc, PSO_qh4_head_m1_fast_argmax);
+                        mtl.set_buf(enc, b_h32_tmp, x_off, 0); mtl.set_buf(enc, head_w, 0, 1);
+                        mtl.set_buf(enc, head_s, 0, 2);  mtl.set_buf(enc, b_tg_vals, 0, 3);
+                        mtl.set_buf(enc, b_tg_idxs, 0, 4); mtl.set_bytes(enc, &P, sizeof(P), 5);
+                    } else {
+                        mtl.set_pso(enc, PSO_bf16_head_m1_fast_argmax);
+                        mtl.set_buf(enc, b_x, x_off, 0); mtl.set_buf(enc, head_w, 0, 1);
+                        mtl.set_buf(enc, b_tg_vals, 0, 2); mtl.set_buf(enc, b_tg_idxs, 0, 3);
+                        mtl.set_bytes(enc, &P, sizeof(P), 4);
+                    }
                     mtl.disp_tg(enc, MTLSizeMake(n_tgs, 1, 1), MTLSizeMake(128, 1, 1));
                     mtl.barrier(enc);
 
@@ -1653,17 +1942,30 @@ public:
                     mtl.set_buf(enc, b_argmax, 0, 2); mtl.set_bytes(enc, &n_tgs, 4, 3);
                     mtl.disp_tg(enc, MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
                 } else if (n_log >= 2u && n_log <= 12u && greedy_only) {
-                    static const PsoId hfa[13] = {
+                    static const PsoId hfa_bf16[13] = {
                         PSO_COUNT, PSO_COUNT, PSO_bf16_head_fast_argmax_m2, PSO_bf16_head_fast_argmax_m3,
                         PSO_bf16_head_fast_argmax_m4, PSO_bf16_head_fast_argmax_m5, PSO_bf16_head_fast_argmax_m6,
                         PSO_bf16_head_fast_argmax_m7, PSO_bf16_head_fast_argmax_m8, PSO_bf16_head_fast_argmax_m9,
                         PSO_bf16_head_fast_argmax_m10, PSO_bf16_head_fast_argmax_m11, PSO_bf16_head_fast_argmax_m12
                     };
+                    static const PsoId hfa_qh4[13] = {
+                        PSO_COUNT, PSO_COUNT, PSO_qh4_head_fast_argmax_m2, PSO_qh4_head_fast_argmax_m3,
+                        PSO_qh4_head_fast_argmax_m4, PSO_qh4_head_fast_argmax_m5, PSO_qh4_head_fast_argmax_m6,
+                        PSO_qh4_head_fast_argmax_m7, PSO_qh4_head_fast_argmax_m8, PSO_qh4_head_fast_argmax_m9,
+                        PSO_qh4_head_fast_argmax_m10, PSO_qh4_head_fast_argmax_m11, PSO_qh4_head_fast_argmax_m12
+                    };
                     uint32_t n_tgs = (129280u + 3u) / 4u;
-                    mtl.set_pso(enc, hfa[n_log]);
-                    mtl.set_buf(enc, b_x, x_off, 0); mtl.set_buf(enc, head_w, 0, 1);
-                    mtl.set_buf(enc, b_tg_vals, 0, 2); mtl.set_buf(enc, b_tg_idxs, 0, 3);
-                    mtl.set_bytes(enc, &P, sizeof(P), 4);
+                    if (head_is_qh4) {
+                        mtl.set_pso(enc, hfa_qh4[n_log]);
+                        mtl.set_buf(enc, b_h32_tmp, x_off, 0); mtl.set_buf(enc, head_w, 0, 1);
+                        mtl.set_buf(enc, head_s, 0, 2);  mtl.set_buf(enc, b_tg_vals, 0, 3);
+                        mtl.set_buf(enc, b_tg_idxs, 0, 4); mtl.set_bytes(enc, &P, sizeof(P), 5);
+                    } else {
+                        mtl.set_pso(enc, hfa_bf16[n_log]);
+                        mtl.set_buf(enc, b_x, x_off, 0); mtl.set_buf(enc, head_w, 0, 1);
+                        mtl.set_buf(enc, b_tg_vals, 0, 2); mtl.set_buf(enc, b_tg_idxs, 0, 3);
+                        mtl.set_bytes(enc, &P, sizeof(P), 4);
+                    }
                     mtl.disp_tg(enc, MTLSizeMake(n_tgs, 1, 1), MTLSizeMake(128, 1, 1));
                     mtl.barrier(enc);
 
@@ -1672,14 +1974,26 @@ public:
                     mtl.set_buf(enc, b_argmax, 0, 2); mtl.set_bytes(enc, &n_tgs, 4, 3);
                     mtl.disp_tg(enc, MTLSizeMake(n_log, 1, 1), MTLSizeMake(256, 1, 1));
                 } else {
-                    static const PsoId hk[13] = {
+                    static const PsoId hk_bf16[13] = {
                         PSO_COUNT, PSO_bf16_head_m1, PSO_bf16_head_m2, PSO_bf16_head_m3, PSO_bf16_head_m4,
                         PSO_bf16_head_m5, PSO_bf16_head_m6, PSO_bf16_head_m7, PSO_bf16_head_m8,
                         PSO_bf16_head_m9, PSO_bf16_head_m10, PSO_bf16_head_m11, PSO_bf16_head_m12
                     };
-                    mtl.set_pso(enc, hk[n_log]);
-                    mtl.set_buf(enc, b_x, x_off, 0); mtl.set_buf(enc, head_w, 0, 1);
-                    mtl.set_buf(enc, b_logits, 0, 2); mtl.set_bytes(enc, &P, sizeof(P), 3);
+                    static const PsoId hk_qh4[13] = {
+                        PSO_COUNT, PSO_qh4_head_m1, PSO_qh4_head_m2, PSO_qh4_head_m3, PSO_qh4_head_m4,
+                        PSO_qh4_head_m5, PSO_qh4_head_m6, PSO_qh4_head_m7, PSO_qh4_head_m8,
+                        PSO_qh4_head_m9, PSO_qh4_head_m10, PSO_qh4_head_m11, PSO_qh4_head_m12
+                    };
+                    if (head_is_qh4) {
+                        mtl.set_pso(enc, hk_qh4[n_log]);
+                        mtl.set_buf(enc, b_h32_tmp, x_off, 0); mtl.set_buf(enc, head_w, 0, 1);
+                        mtl.set_buf(enc, head_s, 0, 2);  mtl.set_buf(enc, b_logits, 0, 3);
+                        mtl.set_bytes(enc, &P, sizeof(P), 4);
+                    } else {
+                        mtl.set_pso(enc, hk_bf16[n_log]);
+                        mtl.set_buf(enc, b_x, x_off, 0); mtl.set_buf(enc, head_w, 0, 1);
+                        mtl.set_buf(enc, b_logits, 0, 2); mtl.set_bytes(enc, &P, sizeof(P), 3);
+                    }
                     mtl.disp_tg(enc, MTLSizeMake((129280u + 3u) / 4u, 1, 1), MTLSizeMake(128, 1, 1));
                     mtl.barrier(enc);
 
@@ -1744,7 +2058,11 @@ public:
 
             bool need_mh_proj = (n_new_mh > 0u && !mtp_main_x_ready);
             mtp_main_x_ready = false;
-            if (need_mh_proj) encode_fp8_linear(enc, b_main_hidden, mtp_main_proj, b_sub_out, n_new_mh);
+            if (need_mh_proj && mtp_main_proj.is_qh4) {
+                encode_hadamard32(enc, b_main_hidden, b_h32_tmp, n_new_mh, 15360u);
+                mtl.barrier(enc);
+            }
+            if (need_mh_proj) encode_fp8_linear(enc, mtp_main_proj.is_qh4 ? b_h32_tmp : b_main_hidden, mtp_main_proj, b_sub_out, n_new_mh);
             {
                 NormParams P{B, 5120, 1e-20f};
                 mtl.set_pso(enc, PSO_embed_lookup_expand_hc);
@@ -1765,10 +2083,11 @@ public:
             encode_hc_rms(enc, cur_h, B);
             {
                 NormParams NP{B, 5120, 1e-20f};
-                mtl.set_pso(enc, PSO_hc_pre_rmsnorm);
+                mtl.set_pso(enc, quant_dense ? PSO_hc_pre_rmsnorm_h32 : PSO_hc_pre_rmsnorm);
                 mtl.set_buf(enc, cur_h, 0, 0); mtl.set_buf(enc, cur_pre, 0, 1);
                 mtl.set_buf(enc, mtp_layers[0].attn_norm, 0, 2); mtl.set_buf(enc, b_x, 0, 3);
                 mtl.set_bytes(enc, &NP, sizeof(NP), 4);
+                if (quant_dense) mtl.set_buf(enc, b_h32_tmp, 0, 5);
                 mtl.disp_tg(enc, MTLSizeMake(B, 1, 1), MTLSizeMake(256, 1, 1));
             }
             mtl.barrier(enc);
@@ -1777,16 +2096,20 @@ public:
                 const auto& L = mtp_layers[s];
                 auto& C = mtp_kv_caches[s];
 
+                if (L.wkv.is_qh4 && n_new_mh > 0u) {
+                    encode_hadamard32(enc, b_mtp_main_x, b_h32_sh, n_new_mh, 5120u);
+                    mtl.barrier(enc);
+                }
                 encode_hc_dots(enc, cur_h, L.hc_attn_fn, B);
-                encode_fp8_linear(enc, b_x, L.wq_a, b_qr, B);
-                encode_fp8_linear(enc, b_x, L.wkv, b_kv, B);
-                if (n_new_mh > 0u) encode_fp8_linear(enc, b_mtp_main_x, L.wkv, b_comp_kv_raw, n_new_mh);
+                encode_fp8_linear(enc, L.wq_a.is_qh4 ? b_h32_tmp : b_x, L.wq_a, b_qr, B);
+                encode_fp8_linear(enc, L.wkv.is_qh4 ? b_h32_tmp : b_x, L.wkv, b_kv, B);
+                if (n_new_mh > 0u) encode_fp8_linear(enc, L.wkv.is_qh4 ? b_h32_sh : b_mtp_main_x, L.wkv, b_comp_kv_raw, n_new_mh);
                 mtl.barrier(enc);
 
                 encode_hc_sinkhorn(enc, L.hc_attn_scale, L.hc_attn_base, nxt_pre, B);
                 {
                     NormParams NP{B, 1280, 1e-20f};
-                    mtl.set_pso(enc, PSO_rmsnorm_bf16);
+                    mtl.set_pso(enc, L.wq_b.is_qh4 ? PSO_rmsnorm_bf16_h32 : PSO_rmsnorm_bf16);
                     mtl.set_buf(enc, b_qr, 0, 0); mtl.set_buf(enc, L.q_norm, 0, 1);
                     mtl.set_buf(enc, b_qr_norm, 0, 2); mtl.set_bytes(enc, &NP, sizeof(NP), 3);
                     mtl.disp_tg(enc, MTLSizeMake(B, 1, 1), MTLSizeMake(256, 1, 1));
@@ -1810,7 +2133,12 @@ public:
 
                 {
                     WqbRopeParams WP{B, L.wq_b.N, L.wq_b.K, start_pos + 1u, 0};
-                    PsoId mwk = (B == 11u) ? PSO_wq_b_rope_m11 : ((B == 9u) ? PSO_wq_b_rope_m9 : ((B == 7u) ? PSO_wq_b_rope_m7 : PSO_wq_b_rope_m5));
+                    PsoId mwk;
+                    if (L.wq_b.is_qh4) {
+                        mwk = (B == 11u) ? PSO_qh4_wq_b_rope_m11 : ((B == 9u) ? PSO_qh4_wq_b_rope_m9 : ((B == 7u) ? PSO_qh4_wq_b_rope_m7 : PSO_qh4_wq_b_rope_m5));
+                    } else {
+                        mwk = (B == 11u) ? PSO_wq_b_rope_m11 : ((B == 9u) ? PSO_wq_b_rope_m9 : ((B == 7u) ? PSO_wq_b_rope_m7 : PSO_wq_b_rope_m5));
+                    }
                     uint32_t mgx = (L.wq_b.N + 7u) / 8u;
                     mtl.set_pso(enc, mwk);
                     mtl.set_buf(enc, b_qr_norm, 0, 0); mtl.set_buf(enc, L.wq_b.w, 0, 1);
@@ -1837,18 +2165,28 @@ public:
                     mtl.disp_tg(enc, MTLSizeMake(64, B, 1), MTLSizeMake(32, 1, 1));
                     mtl.barrier(enc);
                 }
-                encode_wo_a(enc, b_attn_o, L.wo_a, b_wo_a, B);
+                if (L.wo_a.is_qh4) {
+                    encode_hadamard32(enc, b_attn_o, b_h32_tmp, B, 32768u);
+                    mtl.barrier(enc);
+                }
+                encode_wo_a(enc, L.wo_a.is_qh4 ? b_h32_tmp : b_attn_o, L.wo_a, b_wo_a, B);
                 mtl.barrier(enc);
-                encode_fp8_linear(enc, b_wo_a, L.wo_b, b_sub_out, B);
+                if (L.wo_b.is_qh4) {
+                    encode_hadamard32(enc, b_wo_a, b_h32_tmp, B, 8192u);
+                    mtl.barrier(enc);
+                }
+                encode_fp8_linear(enc, L.wo_b.is_qh4 ? b_h32_tmp : b_wo_a, L.wo_b, b_sub_out, B);
                 mtl.barrier(enc);
                 {
                     NormParams NP{B, 5120, 1e-20f};
-                    mtl.set_pso(enc, PSO_hc_post_rms_pre_norm);
+                    bool need_ffn_h32 = (quant_dense || L.moe_quant_mode > 0u);
+                    mtl.set_pso(enc, need_ffn_h32 ? PSO_hc_post_rms_pre_norm_h32 : PSO_hc_post_rms_pre_norm);
                     mtl.set_buf(enc, b_sub_out, 0, 0); mtl.set_buf(enc, cur_h, 0, 1);
                     mtl.set_buf(enc, b_post, 0, 2); mtl.set_buf(enc, b_comb, 0, 3);
                     mtl.set_buf(enc, nxt_pre, 0, 4); mtl.set_buf(enc, L.ffn_norm, 0, 5);
                     mtl.set_buf(enc, nxt_h, 0, 6); mtl.set_buf(enc, b_inv_rms, 0, 7);
                     mtl.set_buf(enc, b_x, 0, 8); mtl.set_bytes(enc, &NP, sizeof(NP), 9);
+                    if (need_ffn_h32) mtl.set_buf(enc, b_h32_tmp, 0, 10);
                     mtl.disp_tg(enc, MTLSizeMake(B, 1, 1), MTLSizeMake(256, 1, 1));
                     mtl.barrier(enc);
                 }
@@ -1860,13 +2198,16 @@ public:
                 {
                     id<MTLBuffer> nxt_norm = (s < 2) ? mtp_layers[s + 1].attn_norm : mtp_out_norm;
                     MoeHcFusedParams FP{B, 5120, L.topk_experts, 1e-20f};
-                    mtl.set_pso(enc, PSO_moe_reduce_hc_post_rms_pre_norm);
+                    bool need_next_h32 = (quant_dense || head_is_qh4);
+                    mtl.set_pso(enc, need_next_h32 ? PSO_moe_reduce_hc_post_rms_pre_norm_h32 : PSO_moe_reduce_hc_post_rms_pre_norm);
                     mtl.set_buf(enc, b_moe_sorted_out, 0, 0); mtl.set_buf(enc, b_sh_out, 0, 1);
                     mtl.set_buf(enc, cur_h, 0, 2); mtl.set_buf(enc, b_post, 0, 3);
                     mtl.set_buf(enc, b_comb, 0, 4); mtl.set_buf(enc, nxt_pre, 0, 5);
                     mtl.set_buf(enc, nxt_norm, 0, 6); mtl.set_buf(enc, nxt_h, 0, 7);
                     mtl.set_buf(enc, b_inv_rms, 0, 8); mtl.set_buf(enc, b_x, 0, 9);
                     mtl.set_bytes(enc, &FP, sizeof(FP), 10);
+                    mtl.set_buf(enc, b_pair_tok, 0, 11);
+                    if (need_next_h32) mtl.set_buf(enc, b_h32_tmp, 0, 12);
                     mtl.disp_tg(enc, MTLSizeMake(B, 1, 1), MTLSizeMake(256, 1, 1));
                     mtl.barrier(enc);
                 }
@@ -1877,14 +2218,23 @@ public:
             {
                 const bool sl = (use_shortlist && shortlist_size > 0u && head_w_short != nil && mtp_markov_head_short != nil);
                 const uint32_t V_cur = sl ? shortlist_size : 129280u;
-                id<MTLBuffer> cur_head = sl ? head_w_short : head_w;
-                id<MTLBuffer> cur_mk_h = sl ? mtp_markov_head_short : mtp_markov_head;
+                id<MTLBuffer> cur_head   = sl ? head_w_short : head_w;
+                id<MTLBuffer> cur_head_s = sl ? head_s_short : head_s;
+                id<MTLBuffer> cur_mk_h   = sl ? mtp_markov_head_short : mtp_markov_head;
 
                 GemmParams P{B, V_cur, 5120};
-                PsoId mhk = (B == 11u) ? PSO_bf16_head_m11 : ((B == 9u) ? PSO_bf16_head_m9 : ((B == 7u) ? PSO_bf16_head_m7 : PSO_bf16_head_m5));
-                mtl.set_pso(enc, mhk);
-                mtl.set_buf(enc, b_x, 0, 0); mtl.set_buf(enc, cur_head, 0, 1);
-                mtl.set_buf(enc, b_logits_mtp, 0, 2); mtl.set_bytes(enc, &P, sizeof(P), 3);
+                if (head_is_qh4) {
+                    PsoId mhk = (B == 11u) ? PSO_qh4_head_m11 : ((B == 9u) ? PSO_qh4_head_m9 : ((B == 7u) ? PSO_qh4_head_m7 : PSO_qh4_head_m5));
+                    mtl.set_pso(enc, mhk);
+                    mtl.set_buf(enc, b_h32_tmp, 0, 0); mtl.set_buf(enc, cur_head, 0, 1);
+                    mtl.set_buf(enc, cur_head_s, 0, 2); mtl.set_buf(enc, b_logits_mtp, 0, 3);
+                    mtl.set_bytes(enc, &P, sizeof(P), 4);
+                } else {
+                    PsoId mhk = (B == 11u) ? PSO_bf16_head_m11 : ((B == 9u) ? PSO_bf16_head_m9 : ((B == 7u) ? PSO_bf16_head_m7 : PSO_bf16_head_m5));
+                    mtl.set_pso(enc, mhk);
+                    mtl.set_buf(enc, b_x, 0, 0); mtl.set_buf(enc, cur_head, 0, 1);
+                    mtl.set_buf(enc, b_logits_mtp, 0, 2); mtl.set_bytes(enc, &P, sizeof(P), 3);
+                }
                 mtl.disp_tg(enc, MTLSizeMake((V_cur + 3u) / 4u, 1, 1), MTLSizeMake(128, 1, 1));
                 mtl.barrier(enc);
 
@@ -1957,7 +2307,11 @@ public:
             bool need_mh_proj = !mtp_main_x_ready;
             mtp_main_x_ready = false;
             if (need_mh_proj) {
-                encode_fp8_linear(enc, b_main_hidden, mtp_main_proj, b_sub_out, n_new_mh);
+                if (mtp_main_proj.is_qh4) {
+                    encode_hadamard32(enc, b_main_hidden, b_h32_tmp, n_new_mh, 15360u);
+                    mtl.barrier(enc);
+                }
+                encode_fp8_linear(enc, mtp_main_proj.is_qh4 ? b_h32_tmp : b_main_hidden, mtp_main_proj, b_sub_out, n_new_mh);
                 mtl.barrier(enc);
                 NormParams NP{n_new_mh, 5120, 1e-20f};
                 mtl.set_pso(enc, PSO_rmsnorm_bf16);
@@ -1966,8 +2320,12 @@ public:
                 mtl.disp_tg(enc, MTLSizeMake(n_new_mh, 1, 1), MTLSizeMake(256, 1, 1));
                 mtl.barrier(enc);
             }
+            if (mtp_layers[0].wkv.is_qh4) {
+                encode_hadamard32(enc, b_mtp_main_x, b_h32_tmp, n_new_mh, 5120u);
+                mtl.barrier(enc);
+            }
             for (int s = 0; s < 3; ++s) {
-                encode_fp8_linear(enc, b_mtp_main_x, mtp_layers[s].wkv, b_comp_kv_raw, n_new_mh);
+                encode_fp8_linear(enc, mtp_layers[s].wkv.is_qh4 ? b_h32_tmp : b_mtp_main_x, mtp_layers[s].wkv, b_comp_kv_raw, n_new_mh);
                 mtl.barrier(enc);
                 KvFusedParams KP{n_new_mh, mh_base_pos, 128, 0, 1e-20f, 0};
                 mtl.set_pso(enc, PSO_kv_norm_rope_win_write);
