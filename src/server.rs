@@ -2,6 +2,7 @@
 //! for OpenAI `/v1/chat/completions`, `/v1/responses`, and Anthropic `/v1/messages`.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -55,6 +56,7 @@ pub struct ServerState {
     pub ctx_limit: u32,
     pub default_dspark: bool,
     pub default_ced: bool,
+    pub webui_dir: Option<PathBuf>,
     pub telemetry: Arc<Mutex<LiveTelemetry>>,
 }
 
@@ -83,11 +85,17 @@ fn error_response(err: ConversionError) -> Response {
 pub async fn serve(state: Arc<ServerState>, host: &str, port: u16) -> Result<(), String> {
     let app = Router::new()
         .route("/health", get(handle_health))
+        .route("/props", get(crate::webui::props))
         .route("/slots", get(handle_slots))
+        .route("/tools", get(crate::webui::no_tools).post(crate::webui::no_tools))
+        .route("/v1/tools", get(crate::webui::no_tools))
+        .route("/v1/streams", get(crate::webui::no_streams))
+        .route("/v1/streams/lookup", post(crate::webui::no_streams))
         .route("/v1/models", get(handle_models))
         .route("/v1/chat/completions", post(handle_chat_completions))
         .route("/v1/responses", post(handle_responses))
         .route("/v1/messages", post(handle_messages))
+        .fallback(get(crate::webui::asset))
         .with_state(state);
 
     let addr = format!("{host}:{port}");
@@ -95,7 +103,7 @@ pub async fn serve(state: Arc<ServerState>, host: &str, port: u16) -> Result<(),
         .await
         .map_err(|e| format!("Failed to bind {addr}: {e}"))?;
     eprintln!("[server] dsx-metal listening on http://{addr}");
-    eprintln!("[server] Endpoints: /v1/chat/completions, /v1/responses, /v1/messages, /v1/models, /health");
+    eprintln!("[server] WebUI: http://{addr}/ | API: /v1/chat/completions, /v1/responses, /v1/messages, /v1/models, /props, /slots, /health");
     axum::serve(listener, app)
         .await
         .map_err(|e| format!("Server error: {e}"))
@@ -112,9 +120,11 @@ async fn handle_health(State(state): State<Arc<ServerState>>) -> impl IntoRespon
 
 async fn handle_slots(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
     let t = state.telemetry.lock().unwrap().clone();
+    let is_processing = !t.state.is_empty() && t.state != "idle";
     Json(json!([{
         "id": 0,
         "n_ctx": state.ctx_limit,
+        "is_processing": is_processing,
         "model": state.model_name,
         "live": {
             "state": if t.state.is_empty() { "idle" } else { t.state.as_str() },
@@ -160,36 +170,63 @@ async fn handle_chat_completions(
     State(state): State<Arc<ServerState>>,
     body: axum::body::Bytes,
 ) -> Response {
-    dispatch_protocol::<ChatCompletionRequest>(state, &body).await
+    dispatch_protocol::<ChatCompletionRequest>(state, &body, true).await
 }
 
 async fn handle_responses(
     State(state): State<Arc<ServerState>>,
     body: axum::body::Bytes,
 ) -> Response {
-    dispatch_protocol::<ResponsesRequest>(state, &body).await
+    dispatch_protocol::<ResponsesRequest>(state, &body, false).await
 }
 
 async fn handle_messages(
     State(state): State<Arc<ServerState>>,
     body: axum::body::Bytes,
 ) -> Response {
-    dispatch_protocol::<MessagesRequest>(state, &body).await
+    dispatch_protocol::<MessagesRequest>(state, &body, false).await
 }
 
-async fn dispatch_protocol<T>(state: Arc<ServerState>, body: &[u8]) -> Response
+async fn dispatch_protocol<T>(
+    state: Arc<ServerState>,
+    body: &[u8],
+    emit_llama_timings: bool,
+) -> Response
 where
     T: ProtocolRequest + serde::de::DeserializeOwned,
     T::Response: Serialize,
     <<T::Response as ProtocolResponse>::ChunkGenerator as ChunkGenerator>::Chunk: Serialize + Send,
 {
-    let caller_temp: Option<f32> = serde_json::from_slice::<serde_json::Value>(body)
-        .ok()
+    let mut body_val: Option<serde_json::Value> = serde_json::from_slice(body).ok();
+    let caller_temp: Option<f32> = body_val
+        .as_ref()
         .and_then(|v| v.get("temperature").and_then(|t| t.as_f64()))
         .map(|t| t as f32);
-    let raw_req: T = match serde_json::from_slice(body) {
-        Ok(r) => r,
-        Err(e) => return error_response(ConversionError::bad_request(format!("Invalid JSON: {e}"))),
+    if emit_llama_timings {
+        if let Some(obj) = body_val.as_mut().and_then(|v| v.as_object_mut()) {
+            // llama.cpp WebUI sends max_tokens: -1 / seed: -1 for "unlimited / random"
+            if obj.get("max_tokens").and_then(|v| v.as_i64()).is_some_and(|n| n <= 0) {
+                obj.remove("max_tokens");
+            }
+            if !obj.contains_key("max_tokens") {
+                if let Some(n) = obj.get("n_predict").and_then(|v| v.as_i64()).filter(|&n| n > 0) {
+                    obj.insert("max_tokens".into(), serde_json::json!(n));
+                }
+            }
+            if obj.get("seed").and_then(|v| v.as_i64()).is_some_and(|n| n < 0) {
+                obj.remove("seed");
+            }
+        }
+    }
+    let raw_req: T = match body_val {
+        Some(v) => match serde_json::from_value(v) {
+            Ok(r) => r,
+            Err(e) => return error_response(ConversionError::bad_request(format!("Invalid JSON: {e}"))),
+        },
+        None => match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => return error_response(ConversionError::bad_request(format!("Invalid JSON: {e}"))),
+        },
     };
     let req: ConversationRequest = match raw_req.convert(conversion_options(&state.model_name)) {
         Ok(r) => r,
@@ -232,6 +269,8 @@ where
 
     let req_id_bg = req_id.clone();
     let prompt_len_total = prompt_ids.len();
+    let timings_slot: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+    let timings_bg = Arc::clone(&timings_slot);
 
     // Spawn blocking GPU inference task streaming token pieces over channel
     tokio::task::spawn_blocking(move || {
@@ -365,6 +404,26 @@ where
         } else {
             InferenceFinishReason::Length
         };
+        {
+            let computed = stats.prompt_tokens.saturating_sub(stats.cached_tokens as u32);
+            let prompt_per_tok = if computed > 0 { stats.prefill_ms / computed as f64 } else { 0.0 };
+            let pred_per_tok = if stats.generated_tokens > 0 {
+                stats.decode_ms / stats.generated_tokens as f64
+            } else {
+                0.0
+            };
+            *timings_bg.lock().unwrap() = Some(json!({
+                "cache_n": stats.cached_tokens,
+                "prompt_n": computed,
+                "prompt_ms": stats.prefill_ms,
+                "prompt_per_token_ms": prompt_per_tok,
+                "prompt_per_second": stats.prefill_tok_s(),
+                "predicted_n": stats.generated_tokens,
+                "predicted_ms": stats.decode_ms,
+                "predicted_per_token_ms": pred_per_tok,
+                "predicted_per_second": stats.decode_tok_s(),
+            }));
+        }
         let _ = tx.send(InferenceChunk::Finish { finish_reason });
         eprintln!(
             "[req {}] prompt={} (cached={}) {:.1}ms ({:.0} t/s) | gen={} {:.1}ms ({:.1} t/s, {:.2} tok/step, tree_alt={}, ngram={})",
@@ -395,9 +454,30 @@ where
             };
             Ok::<_, std::io::Error>(frame)
         });
+        let tid = req_id.clone();
+        let tmodel = model.clone();
+        let timings_stream = futures::stream::iter([()]).filter_map(move |_| {
+            let out = if emit_llama_timings {
+                timings_slot.lock().unwrap().take().map(|t| {
+                    Ok::<_, std::io::Error>(format!(
+                        "data: {}\n\n",
+                        json!({
+                            "id": tid,
+                            "object": "chat.completion.chunk",
+                            "model": tmodel,
+                            "choices": [],
+                            "timings": t,
+                        })
+                    ))
+                })
+            } else {
+                None
+            };
+            futures::future::ready(out)
+        });
         let done = <T::Response as ProtocolResponse>::sse_done_data()
             .map(|d| Ok::<_, std::io::Error>(format!("data: {d}\n\n")));
-        let body_stream = events.chain(futures::stream::iter(done));
+        let body_stream = events.chain(timings_stream).chain(futures::stream::iter(done));
 
         let mut headers = HeaderMap::new();
         headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));

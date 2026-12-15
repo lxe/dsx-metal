@@ -9,7 +9,7 @@ Bare-metal Rust + Metal 4.1 NAX + ObjC++/C++/NEON inference engine for **DeepSee
   - **Verify-Consensus Singleton-Tail Swift Pruning (`--swift-k <f32>`):** Prunes low-confidence singleton tail experts (`rk >= 3` at `0.90`) while always retaining shared multi-token experts (`u_cnt >= 2`) for zero extra memory bandwidth during speculative verification.
 - **Metal 4.1 NAX Kernels:** 80-core M5 Ultra FP8/BF16/MXFP4/`QH4`/`QH2`/`QH3` prefill GEMMs, 64-head 1-pass NAX CSA2 attention with inline inverse RoPE, 4-simdgroup (`TG=128`) decode GEMVs, and fused `wq_b + RoPE` / `moe_reduce + hc_post + rms + pre_norm`.
 - **Adaptive DSpark + Tree + N-gram Decoding:** 3-layer DSpark MTP draft with 73,728-token shortlist, monotone online-calibrated expected-tok/s MoE bandwidth optimizer, 11-token lookback n-gram copy drafter, `flush_mtp_kv()`, and multi-turn prefix KV snapshots.
-- **Official `1214` API Compatibility:** Vendored `deepseek-recipe` serving OpenAI `/v1/chat/completions` (SSE + parallel tool calling), `/v1/responses`, Anthropic `/v1/messages`, `/v1/models`, `/health`, and live `/slots` telemetry.
+- **Embedded llama.cpp WebUI & Official `1214` API:** Vendored `deepseek-recipe` serving OpenAI `/v1/chat/completions` (SSE + parallel tool calling + llama.cpp `timings` tok/s readout), `/v1/responses`, Anthropic `/v1/messages`, `/v1/models`, `/health`, `/props`, and live `/slots` telemetry, plus the embedded llama.cpp chat WebUI at `/` (with optional `--webui-dir <DIR>` override).
 
 ## Measured M5 Ultra Results (`DeepSeek-V4.1-Flash-1214`, 40 Layers)
 
@@ -39,9 +39,9 @@ Bare-metal Rust + Metal 4.1 NAX + ObjC++/C++/NEON inference engine for **DeepSee
 ```bash
 cargo build --release
 
-# Recommended high-throughput mode (~194 GiB RAM, 145-149 tok/s sustained / 245+ tok/s peak):
-./target/release/dsx-metal --ctx 65536 --turbo serve --host 0.0.0.0 --port 8080
+# Recommended high-throughput mode with 1M context (~205 GiB RAM, WebUI at http://localhost:8080/):
+./target/release/dsx-metal --ctx 1048576 --turbo serve --host 0.0.0.0 --port 8080
 
-# 100% lossless mode (~288 GiB RAM):
+# 100% lossless mode (~288 GiB RAM at 64K ctx):
 ./target/release/dsx-metal --ctx 65536 serve --host 0.0.0.0 --port 8080
 ```

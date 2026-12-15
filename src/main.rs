@@ -5,6 +5,7 @@ mod engram;
 mod ffi;
 mod generate;
 mod server;
+mod webui;
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -73,7 +74,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Start OpenAI + Anthropic compatible HTTP server
+    /// Start OpenAI + Anthropic compatible HTTP server with embedded llama.cpp WebUI
     Serve {
         #[arg(long, default_value = "0.0.0.0")]
         host: String,
@@ -81,6 +82,9 @@ enum Command {
         port: u16,
         #[arg(long, default_value = "DeepSeek-V4.1-Flash-1214")]
         model_name: String,
+        /// Optional disk directory overriding the embedded llama.cpp WebUI assets
+        #[arg(long)]
+        webui_dir: Option<PathBuf>,
     },
     /// Generate a response from a prompt on stdout
     Generate {
@@ -190,8 +194,9 @@ async fn main() {
     .expect("initialize DsxEngine");
 
     match cli.cmd {
-        Command::Serve { host, port, model_name } => {
+        Command::Serve { host, port, model_name, webui_dir } => {
             let encoding = build_encoding(&tok);
+            let webui_dir = webui_dir.filter(|p| p.is_dir());
             let state = Arc::new(ServerState {
                 engine: Mutex::new(engine),
                 tokenizer: Arc::new(tok),
@@ -200,6 +205,7 @@ async fn main() {
                 ctx_limit: cli.ctx,
                 default_dspark: !cli.no_dspark,
                 default_ced: !cli.no_ced,
+                webui_dir,
                 telemetry: Arc::new(Mutex::new(server::LiveTelemetry::default())),
             });
             server::serve(state, &host, port).await.expect("serve failed");

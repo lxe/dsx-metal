@@ -12,6 +12,7 @@ deepseek-recipe-core = { path = "vendor/deepseek-recipe/deepseek-recipe-core" }
 deepseek-recipe-encoding = { path = "vendor/deepseek-recipe/deepseek-recipe-encoding" }
 futures = "0.3.31"
 rand = "0.9.2"
+rust-embed = { version = "8", features = ["mime-guess"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.145", features = ["preserve_order"] }
 tokenizers = { version = "0.23.2", default-features = false, features = ["onig"] }
