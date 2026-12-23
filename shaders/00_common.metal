@@ -725,7 +725,7 @@ kernel void logits_sample_gumbel_minp(
         cutoff = sm[0] + P.minp_delta;
     }
 
-    uint g = P.base_pos + m;
+    uint g = P.base_pos + ((P.use_sl > 0u && m >= P.use_sl) ? 1u : m);
     uint rseed = lowbias32(P.seed_lo ^ (g * 0x9E3779B9u) ^ P.seed_hi);
     float bv = -1e30f;
     int   bi = 0;

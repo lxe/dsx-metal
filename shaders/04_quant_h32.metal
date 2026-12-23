@@ -811,12 +811,13 @@ DEF_QH4_HEAD(7)  DEF_QH4_HEAD(8)  DEF_QH4_HEAD(9)  DEF_QH4_HEAD(10) DEF_QH4_HEAD
 #undef DEF_QH4_HEAD
 
 kernel void qh4_head_m1_fast_argmax(
-    device const bfloat* X       [[buffer(0)]],
-    device const uchar*  W       [[buffer(1)]],
-    device const half*   S       [[buffer(2)]],
-    device float*        tg_vals [[buffer(3)]],
-    device uint*         tg_idxs [[buffer(4)]],
-    constant GemmParams& P       [[buffer(5)]],
+    device const bfloat*   X       [[buffer(0)]],
+    device const uchar*    W       [[buffer(1)]],
+    device const half*     S       [[buffer(2)]],
+    device float*          tg_vals [[buffer(3)]],
+    device uint*           tg_idxs [[buffer(4)]],
+    constant GemmParams&   P       [[buffer(5)]],
+    constant GumbelParams& GP      [[buffer(6)]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg   [[simdgroup_index_in_threadgroup]],
     uint tg   [[threadgroup_position_in_grid]]
@@ -849,6 +850,11 @@ kernel void qh4_head_m1_fast_argmax(
     float v1 = (r1 < P.N) ? simd_sum(a1) : -1e30f;
     threadgroup float sv[4]; threadgroup uint si[4];
     if (lane == 0u) {
+        if (GP.inv_T > 0.0f) {
+            uint rseed = lowbias32(GP.seed_lo ^ (GP.base_pos * 0x9E3779B9u) ^ GP.seed_hi);
+            if (r0 < P.N) v0 = v0 * GP.inv_T + gumbel_noise_from_hash(rseed, r0);
+            if (r1 < P.N) v1 = v1 * GP.inv_T + gumbel_noise_from_hash(rseed, r1);
+        }
         if (v1 > v0) { sv[sg] = v1; si[sg] = r1; }
         else         { sv[sg] = v0; si[sg] = r0; }
     }
@@ -865,7 +871,8 @@ template <uint M_S>
 inline void qh4_head_fast_argmax_multi_impl(
     device const bfloat* X, device const uchar* W, device const half* S,
     device float* tg_vals, device uint* tg_idxs,
-    constant GemmParams& P, threadgroup float* sv, threadgroup uint* si,
+    constant GemmParams& P, constant GumbelParams& GP,
+    threadgroup float* sv, threadgroup uint* si,
     uint lane, uint sg, uint tg
 ) {
     uint row = tg * 4u + sg;
@@ -897,7 +904,14 @@ inline void qh4_head_fast_argmax_multi_impl(
     #pragma unroll
     for (uint m = 0u; m < M_S; ++m) {
         float val = (row < P.N) ? simd_sum(acc[m]) : -1e30f;
-        if (lane == 0u) { sv[m * 4u + sg] = val; si[m * 4u + sg] = row; }
+        if (lane == 0u) {
+            if (GP.inv_T > 0.0f && row < P.N) {
+                uint g = GP.base_pos + ((GP.use_sl > 0u && m >= GP.use_sl) ? 1u : m);
+                uint rseed = lowbias32(GP.seed_lo ^ (g * 0x9E3779B9u) ^ GP.seed_hi);
+                val = val * GP.inv_T + gumbel_noise_from_hash(rseed, row);
+            }
+            sv[m * 4u + sg] = val; si[m * 4u + sg] = row;
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u && lane < M_S) {
@@ -917,10 +931,11 @@ kernel void qh4_head_fast_argmax_m##M( \
     device const bfloat* X [[buffer(0)]], device const uchar* W [[buffer(1)]], \
     device const half* S [[buffer(2)]], device float* tg_vals [[buffer(3)]], \
     device uint* tg_idxs [[buffer(4)]], constant GemmParams& P [[buffer(5)]], \
+    constant GumbelParams& GP [[buffer(6)]], \
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]], \
     uint tg [[threadgroup_position_in_grid]] \
 ) { threadgroup float sv[(M) * 4]; threadgroup uint si[(M) * 4]; \
-    qh4_head_fast_argmax_multi_impl<M>(X, W, S, tg_vals, tg_idxs, P, sv, si, lane, sg, tg); }
+    qh4_head_fast_argmax_multi_impl<M>(X, W, S, tg_vals, tg_idxs, P, GP, sv, si, lane, sg, tg); }
 
 DEF_QH4_HEAD_FAST(2)  DEF_QH4_HEAD_FAST(3)  DEF_QH4_HEAD_FAST(4)  DEF_QH4_HEAD_FAST(5)
 DEF_QH4_HEAD_FAST(6)  DEF_QH4_HEAD_FAST(7)  DEF_QH4_HEAD_FAST(8)  DEF_QH4_HEAD_FAST(9)

@@ -94,6 +94,7 @@ namespace dsx {
     X(dspark_attn) \
     X(markov_add_argmax_tg) \
     X(markov_add_gumbel_tg) \
+    X(markov_add_gumbel_top3_tg) \
     X(markov_add_top3_tg) \
     X(reduce_tg_argmax_step) \
     X(reduce_tg_top3_step) \

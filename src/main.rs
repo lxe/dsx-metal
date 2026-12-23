@@ -469,7 +469,7 @@ async fn main() {
                 top_p: 1.0,
                 seed: 42,
                 use_dspark: true,
-                use_tree: false,
+                use_tree: true,
                 use_ngram: true,
                 burst_edit: !cli.no_burst_edit,
                 use_prefix_cache: false,
@@ -478,9 +478,9 @@ async fn main() {
             };
             let (_st_ids, st_st) = run_generation(&mut engine, &code_ids, &stoch_p, |_| true);
             eprintln!(
-                "[bench] Stochastic T=1.0 Gumbel-Max DSpark ({} tok): {:.1}ms ({:.1} tok/s | {:.2} tok/step | draft={:.1}ms verify={:.1}ms)",
+                "[bench] Stochastic T=1.0 Gumbel-Max DSpark ({} tok): {:.1}ms ({:.1} tok/s | {:.2} tok/step | draft={:.1}ms verify={:.1}ms | tree_alt={})",
                 st_st.generated_tokens, st_st.decode_ms, st_st.decode_tok_s(),
-                st_st.avg_tokens_per_step(), st_st.draft_gpu_ms, st_st.verify_gpu_ms
+                st_st.avg_tokens_per_step(), st_st.draft_gpu_ms, st_st.verify_gpu_ms, st_st.tree_alt_hits
             );
 
             let levi_p = GenParams {

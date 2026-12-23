@@ -9,10 +9,10 @@ Bare-metal Rust + Metal 4.1 NAX + ObjC++/C++/NEON inference engine for **DeepSee
   - **Anchor-Protected Swift Routing:** Anchor token `t == 0` always runs exact Top-6 routing (zero KV poisoning); singleton low-confidence draft tail experts (`u_cnt == 1`, `rk >= 3`) are pruned only on speculative draft positions.
 - **Lossless Speculative Decoding at Any Temperature (`T = 0` and `T > 0`):**
   - **DSpark 3-Layer MTP + Tree:** Per-position calibrated expected-tok/s optimizer with 73,728-token shortlist and 1-level speculative tree.
-  - **Coupled Hashed Gumbel-Max (`T > 0, top_p = 1.0`):** Zero-overhead on-GPU stochastic speculation matching DeepSeek's default `T=1.0, top_p=1.0` sampling with zero quality loss.
+  - **Coupled Hashed Gumbel-Max + Tree (`T > 0, top_p = 1.0`):** Fused on-GPU Gumbel-Max inside the `QH4` LM head + 1-level Gumbel-Max speculative tree (`markov_add_gumbel_top3_tg`) matching DeepSeek's default `T=1.0, top_p=1.0` sampling with zero quality loss.
   - **NEON Leviathan Verification (`T > 0, top_p < 1.0`):** Exact rejection sampling for arbitrary `temperature` and `top_p`.
   - **Wide `M <= 128` BurstEdit:** Suffix-array + warm-cursor + shadow-view speculative file editing (including OpenAI `prediction` buffers) backed by a 256-slot non-clobbering SWA KV ring buffer (`400+ tok/s` at both `T=0.0` and `T=1.0`).
-- **Native Metal 4.1 Multimodal Vision (`--turbo` & lossless):** Automatically loads the checkpoint's 32-layer BF16 ViT + 3×3 Aligner (`0.25 s` load, `+0.92 GiB` RAM) with Pillow-exact bicubic preprocessing, 2D RoPE + single-pass FlashAttention, `bias_vl` MoE routing, Engram image-gate masking, and image-keyed prefix KV + vision embedding caching.
+- **Native Metal 4.1 Multimodal Vision (`--turbo` & lossless):** Automatically loads the checkpoint's 32-layer BF16 ViT + 3×3 Aligner (`0.24 s` load, `+0.92 GiB` RAM) with Pillow-exact bicubic preprocessing, 2D RoPE + Zero-SMEM-KV Metal 4.1 NAX `64×64` FlashAttention (`75.8 ms` @ 192 tok, `199.7 ms` @ 977 tok full-res), `bias_vl` MoE routing, Engram image-gate masking, and image-keyed prefix KV + vision embedding caching.
 - **Multi-Turn CED Prefill & Prefix Caching:** Encoder-only + tail-128 decoder prefill works on both cold prompts and multi-turn cached follow-ups (`>256` new tokens), paired with zero-syscall radix-sorted `mmap` Engram lookups and automatic prefix KV snapshots.
 - **OpenAI + Anthropic API & Embedded WebUI:** Serves `/v1/chat/completions` (SSE + images + parallel tool calls + `timings`), `/v1/responses`, `/v1/messages`, `/v1/models`, `/health`, `/props`, `/slots`, and the embedded llama.cpp WebUI at `/` (override with `--webui-dir <DIR>`).
 
@@ -22,11 +22,12 @@ Bare-metal Rust + Metal 4.1 NAX + ObjC++/C++/NEON inference engine for **DeepSee
 |---|---:|---|
 | **Cold Prefill (2K / 16K CED)** | **`2,839` / `3,528 tok/s`** | `698 ms` @ 2K, `4.44 s` @ 16K |
 | **Warm Prefix Cache TTFT (2K / 16K)** | **`59.5` / `61.0 ms`** | `+12` new tokens on cached prefix |
-| **Direct Coding (`T=0.0`, DSpark)** | **`141.0 tok/s`** | `3.71 tok/step` (`256 tok`) |
+| **Direct Coding (`T=0.0`, DSpark)** | **`150.7 tok/s`** | `4.06 tok/step` (`256 tok`) |
 | **Reasoning (`T=0.0`, DSpark + Tree)** | **`128.6 tok/s`** | `3.24 tok/step` (`256 tok`) |
-| **Stochastic Coding (`T=1.0, top_p=1.0`, Gumbel-Max)** | **`148.5 tok/s`** | `4.27 tok/step` (`256 tok`, lossless) |
+| **Stochastic Coding (`T=1.0, top_p=1.0`, Fused Gumbel-Max + Tree)** | **`146.4–148.5 tok/s`** | `3.82–4.27 tok/step` (`256 tok`, lossless) |
 | **Stochastic Coding (`T=0.6, top_p=0.95`, Leviathan)** | **`109.4 tok/s`** | `2.53 tok/step` (`256 tok`, lossless) |
-| **File Edit (`T=0.0` / `T=1.0`, `M<=128` BurstEdit)** | **`400.8` / `400.3 tok/s`** | `68.27 tok/step` (`94.9%` acc, `1024 tok`) |
+| **File Edit (`T=0.0` / `T=1.0`, `M<=128` BurstEdit)** | **`402.1` / `401.9 tok/s`** | `68.27 tok/step` (`94.9%` acc, `1024 tok`) |
+| **Vision Encode (32L BF16 ViT + 3×3 Aligner, NAX FlashAttn)** | **`75.8 ms` / `199.7 ms`** | `728×420` (`192` tok) / `1582×1036` (`977` tok) |
 | **Exact Parity (`--quant-dense --moe-quant qh25`)** | **`128 / 128` bit-exact** | `verify` serial `M=1` vs DSpark |
 | **Memory Footprint (`--turbo`, 64K / 1M ctx)** | **`194 GiB` / `~205 GiB`** | vs `288 GiB` lossless (`-94 GiB`) |
 

@@ -6,6 +6,7 @@
 
 struct VitParams {
     uint  n;
+    uint  n_pad;
     uint  D;
     uint  H;
     uint  nw;
@@ -63,8 +64,9 @@ kernel void vit_bias_add(
     x[gid] = P.acc ? (x[gid] + v) : v;
 }
 
-// 3. qkv[n, 3*H*64] (f32) + bqkv (bf16) -> q, k, v as bf16 [H, n, 64] with exact 2D RoPE
-// Grid: (n, H, 1), TG: (32, 1, 1)
+// 3. qkv[n, 3*H*64] (f32) + bqkv (bf16) -> q, k, v as bf16 [H, n_pad, 64] with exact 2D RoPE
+//    Zero-fills padded rows t in [n, n_pad) for safe 64x64 NAX FlashAttention loads.
+// Grid: (n_pad, H, 1), TG: (32, 1, 1)
 kernel void vit_rope_split(
     device const float*  qkv  [[buffer(0)]],
     device const bfloat* bqkv [[buffer(1)]],
@@ -76,6 +78,13 @@ kernel void vit_rope_split(
     uint2 tg [[threadgroup_position_in_grid]]
 ) {
     const uint t = tg.x, h = tg.y;
+    const ulong o = (ulong(h) * P.n_pad + t) * 64u;
+    if (t >= P.n) {
+        Q[o + i] = bfloat(0.0f); Q[o + i + 32u] = bfloat(0.0f);
+        K[o + i] = bfloat(0.0f); K[o + i + 32u] = bfloat(0.0f);
+        V[o + i] = bfloat(0.0f); V[o + i + 32u] = bfloat(0.0f);
+        return;
+    }
     const uint D = P.H * 64u;
     device const float* row = qkv + ulong(t) * (3u * D);
     const uint hp = t / P.nw;
@@ -84,7 +93,6 @@ kernel void vit_rope_split(
     const float inv = pow(P.theta, -float(2u * f) / 32.0f);
     const float ang = float((i < 16u) ? hp : wp) * inv;
     const float c = cos(ang), s = sin(ang);
-    const ulong o = (ulong(h) * P.n + t) * 64u;
 
     for (uint part = 0u; part < 2u; ++part) {
         device const float*  src = row  + part * D + h * 64u;
@@ -101,73 +109,198 @@ kernel void vit_rope_split(
     V[o + i + 32u] = bfloat(vsrc[i + 32u] + float(vbb[i + 32u]));
 }
 
-// 4. Single-pass Full-Attention FlashAttention for hd=64 (ZERO O(N^2) buffer!)
-// 4 SGs/TG = 4 query rows per TG; each SG has 32 lanes x 2 elems = 64 head_dim!
-// Tiles K/V in 32-key blocks into 8 KB threadgroup memory.
-// Grid: (ceil(n / 4), H, 1), TG: (128, 1, 1)
+// 4. Zero-SMEM-KV Metal 4.1 NAX Bidirectional FlashAttention for hd=64
+//    - M_TILE = 64, N_TILE = 64, 8 SGs (256 threads), 24.6 KB SMEM, 2 barriers/tile
+//    - Direct device-memory QK^T and PV NAX matmul2d (zero SMEM staging for K/V)
+//    - Base-2 lazy softmax rescale (kLazyThreshold = 8.0f), fused transpose into cat[n, H*64]
+// Grid: (ceil(n / 64), H, 1), TG: (256, 1, 1)
 kernel void vit_flash_attn_hd64(
-    device const bfloat* Q   [[buffer(0)]], // [H, n, 64]
-    device const bfloat* K   [[buffer(1)]], // [H, n, 64]
-    device const bfloat* V   [[buffer(2)]], // [H, n, 64]
+    device const bfloat* Q   [[buffer(0)]], // [H, n_pad, 64]
+    device const bfloat* K   [[buffer(1)]], // [H, n_pad, 64]
+    device const bfloat* V   [[buffer(2)]], // [H, n_pad, 64]
     device bfloat*       cat [[buffer(3)]], // [n, H * 64]
     constant VitParams&  P   [[buffer(4)]],
     uint  tid  [[thread_index_in_threadgroup]],
     uint  lane [[thread_index_in_simdgroup]],
     uint  sg   [[simdgroup_index_in_threadgroup]],
-    uint2 tg   [[threadgroup_position_in_grid]]
+    uint2 tgid [[threadgroup_position_in_grid]]
 ) {
+    constexpr uint M_TILE = 64u;
+    constexpr uint N_TILE = 64u;
+    constexpr uint LANES_PER_ROW = 4u; // 256 threads / 64 rows
+    constexpr uint RUNS = 4u;          // 64 cols / (4 lanes * 4 floats)
+    constexpr float kLazyThreshold = 8.0f;
+
     const uint n = P.n;
-    const uint h = tg.y;
-    const uint q_idx = tg.x * 4u + sg;
-    const bool q_valid = (q_idx < n);
-    const ulong h_base = ulong(h) * n * 64u;
+    const uint h = tgid.y;
+    const uint q0 = tgid.x * M_TILE;
+    if (q0 >= n) return;
+    const uint live_rows = min(M_TILE, n - q0);
 
-    float2 qv = float2(0.0f);
-    if (q_valid) {
-        qv = float2(*reinterpret_cast<device const bfloat2*>(Q + h_base + ulong(q_idx) * 64u + lane * 2u));
+    threadgroup float  scores_s[M_TILE * N_TILE]; // 16 KB
+    threadgroup bfloat probs_s[M_TILE * N_TILE];  //  8 KB
+    threadgroup float  prev_scale[M_TILE];
+    threadgroup float  row_inv_l[M_TILE];
+    threadgroup uint   sg_bits_lo[8];
+    threadgroup uint   sg_bits_hi[8];
+
+    const uint row  = tid >> 2; // 0..63
+    const uint part = tid & 3u; // 0..3
+
+    constexpr auto desc_qk = matmul2d_descriptor(
+        int(M_TILE), int(N_TILE), 64, false, true, false);
+    constexpr auto desc_pv = matmul2d_descriptor(
+        int(M_TILE), 64, int(N_TILE), false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_qk, execution_simdgroups<8>> op_qk;
+    matmul2d<desc_pv, execution_simdgroups<8>> op_pv;
+
+    using QT     = tensor<device bfloat, extents<int, 64, int(M_TILE)>, tensor_inline>;
+    using KT     = tensor<device bfloat, extents<int, 64, int(N_TILE)>, tensor_inline>;
+    using ProbsT = tensor<threadgroup bfloat, extents<int, int(N_TILE), int(M_TILE)>, tensor_inline>;
+    using VT     = tensor<device bfloat, extents<int, 64, int(N_TILE)>, tensor_inline>;
+
+    auto tScores = tensor<threadgroup float, extents<int, int(N_TILE), int(M_TILE)>, tensor_inline>(
+        scores_s, extents<int, int(N_TILE), int(M_TILE)>());
+    auto tProbs  = ProbsT(probs_s, extents<int, int(N_TILE), int(M_TILE)>());
+
+    device const bfloat* head_q = Q + ulong(h) * P.n_pad * 64u + ulong(q0) * 64u;
+    device const bfloat* head_k = K + ulong(h) * P.n_pad * 64u;
+    device const bfloat* head_v = V + ulong(h) * P.n_pad * 64u;
+
+    auto q_t = QT(const_cast<device bfloat*>(head_q), extents<int, 64, int(M_TILE)>(), array<int, 2>{1, 64});
+
+    auto o_ct = op_pv.template get_destination_cooperative_tensor<ProbsT, VT, float>();
+    uint my_mask_lo = 0u;
+    uint my_mask_hi = 0u;
+    #pragma unroll
+    for (ushort i = 0; i < o_ct.get_capacity(); ++i) {
+        if (o_ct.is_valid_element(i)) {
+            o_ct[i] = 0.0f;
+            auto idx = o_ct.get_multidimensional_index(i);
+            uint r = uint(idx[1]);
+            if (r < 32u) my_mask_lo |= (1u << r);
+            else         my_mask_hi |= (1u << (r - 32u));
+        }
     }
 
-    threadgroup bfloat Ks[32 * 64];
-    threadgroup bfloat Vs[32 * 64];
+    float running_max = -1e30f;
+    float running_sum = 0.0f;
+    const float scale_log2 = P.scale * 1.4426950408889634f;
 
-    float m_max = -INFINITY;
-    float l_sum = 0.0f;
-    float2 acc = float2(0.0f);
+    threadgroup const float4* row_scores = reinterpret_cast<threadgroup const float4*>(scores_s + row * N_TILE);
+    threadgroup bfloat4*      row_probs  = reinterpret_cast<threadgroup bfloat4*>(probs_s + row * N_TILE);
 
-    for (uint kb = 0u; kb < n; kb += 32u) {
-        const uint kend = min(32u, n - kb);
-        // Cooperative load of 32 x 64 K & V tiles (128 threads x 16 elems = 2048 elems!)
-        for (uint e = tid; e < 32u * 32u; e += 128u) {
-            uint kr = e >> 5;
-            uint kc = (e & 31u) * 2u;
-            if (kr < kend) {
-                ulong off = h_base + ulong(kb + kr) * 64u + kc;
-                *reinterpret_cast<threadgroup bfloat2*>(Ks + kr * 64u + kc) = *reinterpret_cast<device const bfloat2*>(K + off);
-                *reinterpret_cast<threadgroup bfloat2*>(Vs + kr * 64u + kc) = *reinterpret_cast<device const bfloat2*>(V + off);
+    for (uint k0 = 0u; k0 < n; k0 += N_TILE) {
+        device const bfloat* k_ptr = head_k + ulong(k0) * 64u;
+        auto k_t = KT(const_cast<device bfloat*>(k_ptr), extents<int, 64, int(N_TILE)>(), array<int, 2>{1, 64});
+        auto sc_ct = op_qk.template get_destination_cooperative_tensor<QT, KT, float>();
+        op_qk.run(q_t, k_t, sc_ct);
+        sc_ct.store(tScores);
+        threadgroup_barrier(mem_flags::mem_threadgroup); // BARRIER #1
+
+        const bool is_whole = (k0 + N_TILE <= n) && (row < live_rows);
+        float4 raw_v[RUNS];
+        float raw_max = -1e20f;
+        if (is_whole) {
+            #pragma unroll
+            for (ushort r = 0; r < RUNS; ++r) {
+                float4 sc = row_scores[r * LANES_PER_ROW + part];
+                raw_v[r] = sc;
+                raw_max = max(raw_max, max(max(sc[0], sc[1]), max(sc[2], sc[3])));
+            }
+        } else if (row < live_rows) {
+            #pragma unroll
+            for (ushort r = 0; r < RUNS; ++r) {
+                const uint col_base = (r * LANES_PER_ROW + part) << 2;
+                float4 sc = row_scores[r * LANES_PER_ROW + part];
+                #pragma unroll
+                for (uint j = 0u; j < 4u; ++j) {
+                    if (k0 + col_base + j >= n) sc[j] = -1e20f;
+                }
+                raw_v[r] = sc;
+                raw_max = max(raw_max, max(max(sc[0], sc[1]), max(sc[2], sc[3])));
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        raw_max = max(raw_max, simd_shuffle_xor(raw_max, 1));
+        raw_max = max(raw_max, simd_shuffle_xor(raw_max, 2));
 
-        if (q_valid) {
-            for (uint kr = 0u; kr < kend; ++kr) {
-                float2 kv = float2(*reinterpret_cast<threadgroup const bfloat2*>(Ks + kr * 64u + lane * 2u));
-                float s = simd_sum(dot(qv, kv)) * P.scale;
-                float m_new = max(m_max, s);
-                float alpha = exp(m_max - m_new);
-                float p = exp(s - m_new);
-                float2 vv = float2(*reinterpret_cast<threadgroup const bfloat2*>(Vs + kr * 64u + lane * 2u));
-                acc = acc * alpha + vv * p;
-                l_sum = l_sum * alpha + p;
-                m_max = m_new;
+        bool grew = false;
+        float scale = 1.0f;
+        if (row < live_rows && raw_max > -1e19f) {
+            const float tile_max = raw_max * scale_log2;
+            float next_max;
+            if (running_max < -1e25f) {
+                next_max = tile_max;
+                grew = false;
+                scale = 1.0f;
+            } else if (tile_max > running_max + kLazyThreshold) {
+                next_max = tile_max;
+                grew = true;
+                scale = fast::exp2(running_max - next_max);
+            } else {
+                next_max = running_max;
+                grew = false;
+                scale = 1.0f;
+            }
+            const float neg_max = -next_max;
+            float tile_sum = 0.0f;
+            #pragma unroll
+            for (ushort r = 0; r < RUNS; ++r) {
+                float4 ex = fast::exp2(fma(raw_v[r], scale_log2, neg_max));
+                tile_sum += (ex[0] + ex[1]) + (ex[2] + ex[3]);
+                row_probs[r * LANES_PER_ROW + part] = bfloat4(ex);
+            }
+            tile_sum += simd_shuffle_xor(tile_sum, 1);
+            tile_sum += simd_shuffle_xor(tile_sum, 2);
+            running_sum = running_sum * scale + tile_sum;
+            running_max = next_max;
+        } else {
+            #pragma unroll
+            for (ushort r = 0; r < RUNS; ++r) {
+                row_probs[r * LANES_PER_ROW + part] = bfloat4(float4(0.0f));
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint bit_lo = (part == 0u && grew && row < 32u)  ? (1u << row) : 0u;
+        const uint bit_hi = (part == 0u && grew && row >= 32u) ? (1u << (row - 32u)) : 0u;
+        const uint sgb_lo = simd_or(bit_lo);
+        const uint sgb_hi = simd_or(bit_hi);
+        if (part == 0u) prev_scale[row] = scale;
+        if (lane == 0u) { sg_bits_lo[sg] = sgb_lo; sg_bits_hi[sg] = sgb_hi; }
+        threadgroup_barrier(mem_flags::mem_threadgroup); // BARRIER #2
+
+        const uint mask_lo = (sg_bits_lo[0] | sg_bits_lo[1]) | (sg_bits_lo[2] | sg_bits_lo[3]) |
+                             (sg_bits_lo[4] | sg_bits_lo[5]) | (sg_bits_lo[6] | sg_bits_lo[7]);
+        const uint mask_hi = (sg_bits_hi[0] | sg_bits_hi[1]) | (sg_bits_hi[2] | sg_bits_hi[3]) |
+                             (sg_bits_hi[4] | sg_bits_hi[5]) | (sg_bits_hi[6] | sg_bits_hi[7]);
+        if (((mask_lo & my_mask_lo) | (mask_hi & my_mask_hi)) != 0u) {
+            #pragma unroll
+            for (ushort i = 0; i < o_ct.get_capacity(); ++i) {
+                if (!o_ct.is_valid_element(i)) continue;
+                auto idx = o_ct.get_multidimensional_index(i);
+                o_ct[i] *= prev_scale[uint(idx[1])];
+            }
+        }
+
+        device const bfloat* v_ptr = head_v + ulong(k0) * 64u;
+        auto v_t = VT(const_cast<device bfloat*>(v_ptr), extents<int, 64, int(N_TILE)>(), array<int, 2>{1, 64});
+        op_pv.run(tProbs, v_t, o_ct);
     }
 
-    if (q_valid) {
-        float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-        float2 out_v = acc * inv_l;
-        *reinterpret_cast<device bfloat2*>(cat + ulong(q_idx) * (P.H * 64u) + h * 64u + lane * 2u) = bfloat2(out_v);
+    if (part == 0u && row < live_rows) {
+        row_inv_l[row] = (running_sum > 0.0f) ? (1.0f / running_sum) : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    #pragma unroll
+    for (ushort i = 0; i < o_ct.get_capacity(); ++i) {
+        if (!o_ct.is_valid_element(i)) continue;
+        auto idx = o_ct.get_multidimensional_index(i);
+        uint d = uint(idx[0]);
+        uint r = uint(idx[1]);
+        if (r < live_rows) {
+            cat[ulong(q0 + r) * (P.H * 64u) + ulong(h) * 64u + d] = bfloat(o_ct[i] * row_inv_l[r]);
+        }
     }
 }
 

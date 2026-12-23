@@ -54,7 +54,7 @@ struct GumbelParams {
     uint32_t seed_lo, seed_hi, base_pos, use_sl;
 };
 struct VitParams {
-    uint32_t n, D, H, nw, nh, lw, acc, has_bias;
+    uint32_t n, n_pad, D, H, nw, nh, lw, acc, has_bias;
     float    eps, theta, scale;
 };
 
@@ -2044,16 +2044,20 @@ public:
                 size_t x_off = (return_all_logits && cur_M <= 128u) ? 0 : size_t(cur_M - 1) * 5120 * 2;
                 uint32_t sample_base_pos = cur_start_pos + ((return_all_logits && cur_M <= 128u) ? 0u : (cur_M - 1u));
                 const bool use_gpu_gumbel = greedy_only && gumbel_active;
+                const bool use_fused_gumbel = use_gpu_gumbel && head_is_qh4 && (gumbel_minp_delta <= -1e20f);
+                GumbelParams GP_head{129280u, n_log, use_fused_gumbel ? gumbel_inv_T : 0.0f, gumbel_minp_delta,
+                                     gumbel_seed_lo, gumbel_seed_hi, sample_base_pos, tree_trunk};
                 GemmParams P{n_log, 129280, 5120};
                 if (overlap_mtp) encode_fp8_linear(enc, mtp_main_proj.is_qh4 ? b_h32_sh : b_main_hidden, mtp_main_proj, b_sub_out, cur_M);
 
-                if (n_log == 1u && greedy_only && !use_gpu_gumbel) {
+                if (n_log == 1u && greedy_only && (!use_gpu_gumbel || use_fused_gumbel)) {
                     uint32_t n_tgs = (129280u + 7u) / 8u;
                     if (head_is_qh4) {
                         mtl.set_pso(enc, PSO_qh4_head_m1_fast_argmax);
                         mtl.set_buf(enc, b_h32_tmp, x_off, 0); mtl.set_buf(enc, head_w, 0, 1);
                         mtl.set_buf(enc, head_s, 0, 2);  mtl.set_buf(enc, b_tg_vals, 0, 3);
                         mtl.set_buf(enc, b_tg_idxs, 0, 4); mtl.set_bytes(enc, &P, sizeof(P), 5);
+                        mtl.set_bytes(enc, &GP_head, sizeof(GP_head), 6);
                     } else {
                         mtl.set_pso(enc, PSO_bf16_head_m1_fast_argmax);
                         mtl.set_buf(enc, b_x, x_off, 0); mtl.set_buf(enc, head_w, 0, 1);
@@ -2067,7 +2071,7 @@ public:
                     mtl.set_buf(enc, b_tg_vals, 0, 0); mtl.set_buf(enc, b_tg_idxs, 0, 1);
                     mtl.set_buf(enc, b_argmax, 0, 2); mtl.set_bytes(enc, &n_tgs, 4, 3);
                     mtl.disp_tg(enc, MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
-                } else if (n_log >= 2u && n_log <= 12u && greedy_only && !use_gpu_gumbel) {
+                } else if (n_log >= 2u && n_log <= 12u && greedy_only && (!use_gpu_gumbel || use_fused_gumbel)) {
                     static const PsoId hfa_bf16[13] = {
                         PSO_COUNT, PSO_COUNT, PSO_bf16_head_fast_argmax_m2, PSO_bf16_head_fast_argmax_m3,
                         PSO_bf16_head_fast_argmax_m4, PSO_bf16_head_fast_argmax_m5, PSO_bf16_head_fast_argmax_m6,
@@ -2086,6 +2090,7 @@ public:
                         mtl.set_buf(enc, b_h32_tmp, x_off, 0); mtl.set_buf(enc, head_w, 0, 1);
                         mtl.set_buf(enc, head_s, 0, 2);  mtl.set_buf(enc, b_tg_vals, 0, 3);
                         mtl.set_buf(enc, b_tg_idxs, 0, 4); mtl.set_bytes(enc, &P, sizeof(P), 5);
+                        mtl.set_bytes(enc, &GP_head, sizeof(GP_head), 6);
                     } else {
                         mtl.set_pso(enc, hfa_bf16[n_log]);
                         mtl.set_buf(enc, b_x, x_off, 0); mtl.set_buf(enc, head_w, 0, 1);
@@ -2141,7 +2146,7 @@ public:
 
                     if (use_gpu_gumbel) {
                         GumbelParams GP{129280u, n_log, gumbel_inv_T, gumbel_minp_delta,
-                                        gumbel_seed_lo, gumbel_seed_hi, sample_base_pos, 0u};
+                                        gumbel_seed_lo, gumbel_seed_hi, sample_base_pos, tree_trunk};
                         mtl.set_pso(enc, PSO_logits_sample_gumbel_minp);
                         mtl.set_buf(enc, b_logits, 0, 0); mtl.set_buf(enc, b_argmax, 0, 1);
                         mtl.set_bytes(enc, &GP, sizeof(GP), 2);
@@ -2397,7 +2402,27 @@ public:
                 uint32_t n_tgs = (V_cur + 127u) / 128u;
                 for (uint32_t step = 0; step < B; ++step) {
                     MarkovStepParams MP{step, V_cur, 256};
-                    if (gumbel_active) {
+                    if (gumbel_active && step == 0u && out_alt != nullptr) {
+                        GumbelParams GP{V_cur, step, gumbel_inv_T, gumbel_minp_delta,
+                                        gumbel_seed_lo, gumbel_seed_hi, start_pos + 1u, uint32_t(sl ? 1u : 0u)};
+                        mtl.set_pso(enc, PSO_markov_add_gumbel_top3_tg);
+                        mtl.set_buf(enc, mtp_markov_embed, 0, 0); mtl.set_buf(enc, cur_mk_h, 0, 1);
+                        mtl.set_buf(enc, b_argmax, 0, 2); mtl.set_buf(enc, b_logits_mtp, 0, 3);
+                        mtl.set_buf(enc, sl ? b_short_map : b_argmax, 0, 4);
+                        mtl.set_buf(enc, b_tg_vals, 0, 5); mtl.set_buf(enc, b_tg_idxs, 0, 6);
+                        mtl.set_bytes(enc, &GP, sizeof(GP), 7);
+                        mtl.disp_tg(enc, MTLSizeMake(n_tgs, 1, 1), MTLSizeMake(128, 1, 1));
+                        mtl.barrier(enc);
+
+                        MarkovStepParams RP{step, n_tgs * 3u, uint32_t(sl ? 1u : 0u)};
+                        mtl.set_pso(enc, PSO_reduce_tg_top3_step);
+                        mtl.set_buf(enc, b_tg_vals, 0, 0); mtl.set_buf(enc, b_tg_idxs, 0, 1);
+                        mtl.set_buf(enc, sl ? b_short_map : b_argmax, 0, 2);
+                        mtl.set_buf(enc, b_argmax, 0, 3); mtl.set_buf(enc, b_conf, 0, 4);
+                        mtl.set_bytes(enc, &RP, sizeof(RP), 5);
+                        mtl.disp_tg(enc, MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+                        mtl.barrier(enc);
+                    } else if (gumbel_active) {
                         GumbelParams GP{V_cur, step, gumbel_inv_T, gumbel_minp_delta,
                                         gumbel_seed_lo, gumbel_seed_hi, start_pos + 1u, uint32_t(sl ? 1u : 0u)};
                         mtl.set_pso(enc, PSO_markov_add_gumbel_tg);
@@ -2752,18 +2777,22 @@ public:
         @autoreleasepool {
             auto t0 = std::chrono::steady_clock::now();
             constexpr uint32_t D = 1024u, H = 16u, INTER = 2816u, DIM = 5120u;
+            const uint32_t n_pad = ((n + 63u) / 64u) * 64u;
 
             id<MTLBuffer> v_patches = mtl.alloc_staging(size_t(n) * 608ULL * 2ULL);
             std::memcpy([v_patches contents], patches_bf16_pad608, size_t(n) * 608ULL * 2ULL);
 
-            id<MTLBuffer> v_x   = mtl.alloc_staging(size_t(n) * D * 4ULL);
-            id<MTLBuffer> v_tmp = mtl.alloc_staging(std::max<size_t>(size_t(n) * (2ULL * INTER), size_t(l) * DIM) * 4ULL);
-            id<MTLBuffer> v_xn  = mtl.alloc_staging(std::max<size_t>(size_t(n) * INTER, size_t(l) * DIM) * 2ULL);
-            id<MTLBuffer> v_q   = mtl.alloc_staging(size_t(n) * D * 2ULL);
-            id<MTLBuffer> v_k   = mtl.alloc_staging(size_t(n) * D * 2ULL);
-            id<MTLBuffer> v_v   = mtl.alloc_staging(size_t(n) * D * 2ULL);
-            id<MTLBuffer> v_cat = mtl.alloc_staging(size_t(n) * D * 2ULL);
-            id<MTLBuffer> v_uf  = mtl.alloc_staging(size_t(l) * (9ULL * D) * 2ULL);
+            auto alloc_priv = [&](size_t bytes) -> id<MTLBuffer> {
+                return [mtl.device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+            };
+            id<MTLBuffer> v_x   = alloc_priv(size_t(n) * D * 4ULL);
+            id<MTLBuffer> v_tmp = alloc_priv(std::max<size_t>(size_t(n) * (2ULL * INTER), size_t(l) * DIM) * 4ULL);
+            id<MTLBuffer> v_xn  = alloc_priv(std::max<size_t>(size_t(n) * INTER, size_t(l) * DIM) * 2ULL);
+            id<MTLBuffer> v_q   = alloc_priv(size_t(n_pad) * D * 2ULL);
+            id<MTLBuffer> v_k   = alloc_priv(size_t(n_pad) * D * 2ULL);
+            id<MTLBuffer> v_v   = alloc_priv(size_t(n_pad) * D * 2ULL);
+            id<MTLBuffer> v_cat = alloc_priv(size_t(n) * D * 2ULL);
+            id<MTLBuffer> v_uf  = alloc_priv(size_t(l) * (9ULL * D) * 2ULL);
             id<MTLBuffer> v_y2  = mtl.alloc_staging(size_t(l) * DIM * 4ULL);
 
             id<MTLCommandBuffer> cb = [mtl.queue commandBuffer];
@@ -2773,7 +2802,7 @@ public:
             encode_bf16_linear(enc, v_patches, vis_patch_w, v_tmp, n, D, 608u, true);
             mtl.barrier(enc);
             {
-                VitParams VP{n, D, H, n_vit_w, n_vit_h, n_llm_w, 0u, 1u, 1e-6f, 10000.0f, 0.125f};
+                VitParams VP{n, n_pad, D, H, n_vit_w, n_vit_h, n_llm_w, 0u, 1u, 1e-6f, 10000.0f, 0.125f};
                 mtl.set_pso(enc, PSO_vit_bias_add);
                 mtl.set_buf(enc, v_x, 0, 0); mtl.set_buf(enc, v_tmp, 0, 1);
                 mtl.set_buf(enc, vis_patch_b, 0, 2); mtl.set_bytes(enc, &VP, sizeof(VP), 3);
@@ -2784,9 +2813,9 @@ public:
             // 2. 32 ViT blocks
             for (int bi = 0; bi < 32; ++bi) {
                 const auto& blk = vis_blocks[bi];
-                VitParams VP{n, D, H, n_vit_w, n_vit_h, n_llm_w, 1u, 1u, 1e-6f, 10000.0f, 0.125f};
+                VitParams VP{n, n_pad, D, H, n_vit_w, n_vit_h, n_llm_w, 1u, 1u, 1e-6f, 10000.0f, 0.125f};
 
-                // norm1 -> wqkv -> 2D RoPE split -> FlashAttention -> wo + bias + residual
+                // norm1 -> wqkv -> 2D RoPE split -> NAX 64x64 FlashAttention -> wo + bias + residual
                 mtl.set_pso(enc, PSO_vit_rmsnorm);
                 mtl.set_buf(enc, v_x, 0, 0); mtl.set_buf(enc, blk.norm1, 0, 1);
                 mtl.set_buf(enc, v_xn, 0, 2); mtl.set_bytes(enc, &VP, sizeof(VP), 3);
@@ -2800,14 +2829,14 @@ public:
                 mtl.set_buf(enc, v_tmp, 0, 0); mtl.set_buf(enc, blk.bqkv, 0, 1);
                 mtl.set_buf(enc, v_q, 0, 2); mtl.set_buf(enc, v_k, 0, 3); mtl.set_buf(enc, v_v, 0, 4);
                 mtl.set_bytes(enc, &VP, sizeof(VP), 5);
-                mtl.disp_tg(enc, MTLSizeMake(n, H, 1), MTLSizeMake(32, 1, 1));
+                mtl.disp_tg(enc, MTLSizeMake(n_pad, H, 1), MTLSizeMake(32, 1, 1));
                 mtl.barrier(enc);
 
                 mtl.set_pso(enc, PSO_vit_flash_attn_hd64);
                 mtl.set_buf(enc, v_q, 0, 0); mtl.set_buf(enc, v_k, 0, 1);
                 mtl.set_buf(enc, v_v, 0, 2); mtl.set_buf(enc, v_cat, 0, 3);
                 mtl.set_bytes(enc, &VP, sizeof(VP), 4);
-                mtl.disp_tg(enc, MTLSizeMake((n + 3u) / 4u, H, 1), MTLSizeMake(128, 1, 1));
+                mtl.disp_tg(enc, MTLSizeMake(n_pad / 64u, H, 1), MTLSizeMake(256, 1, 1));
                 mtl.barrier(enc);
 
                 encode_bf16_linear(enc, v_cat, blk.wo, v_tmp, n, D, D, true);
@@ -2829,7 +2858,7 @@ public:
                 encode_bf16_linear(enc, v_xn, blk.w1, v_tmp, n, 2u * INTER, D, true);
                 mtl.barrier(enc);
 
-                VitParams VP_sg{n, INTER, H, n_vit_w, n_vit_h, n_llm_w, 0u, 0u, 1e-6f, 10000.0f, 0.125f};
+                VitParams VP_sg{n, n_pad, INTER, H, n_vit_w, n_vit_h, n_llm_w, 0u, 0u, 1e-6f, 10000.0f, 0.125f};
                 mtl.set_pso(enc, PSO_vit_swiglu);
                 mtl.set_buf(enc, v_tmp, 0, 0); mtl.set_buf(enc, v_xn, 0, 1);
                 mtl.set_bytes(enc, &VP_sg, sizeof(VP_sg), 2);
@@ -2839,7 +2868,7 @@ public:
                 encode_bf16_linear(enc, v_xn, blk.w2, v_tmp, n, D, INTER, true);
                 mtl.barrier(enc);
 
-                VitParams VP_nb{n, D, H, n_vit_w, n_vit_h, n_llm_w, 1u, 0u, 1e-6f, 10000.0f, 0.125f};
+                VitParams VP_nb{n, n_pad, D, H, n_vit_w, n_vit_h, n_llm_w, 1u, 0u, 1e-6f, 10000.0f, 0.125f};
                 mtl.set_pso(enc, PSO_vit_bias_add);
                 mtl.set_buf(enc, v_x, 0, 0); mtl.set_buf(enc, v_tmp, 0, 1);
                 mtl.set_buf(enc, b_dummy, 0, 2); mtl.set_bytes(enc, &VP_nb, sizeof(VP_nb), 3);
@@ -2849,7 +2878,7 @@ public:
 
             // 3. Final ViT RMSNorm -> 3x3 Unfold -> Aligner w1 + GELU -> Aligner w2 + bias
             {
-                VitParams VP{n, D, H, n_vit_w, n_vit_h, n_llm_w, 0u, 0u, 1e-6f, 10000.0f, 0.125f};
+                VitParams VP{n, n_pad, D, H, n_vit_w, n_vit_h, n_llm_w, 0u, 0u, 1e-6f, 10000.0f, 0.125f};
                 mtl.set_pso(enc, PSO_vit_rmsnorm);
                 mtl.set_buf(enc, v_x, 0, 0); mtl.set_buf(enc, vis_norm, 0, 1);
                 mtl.set_buf(enc, v_xn, 0, 2); mtl.set_bytes(enc, &VP, sizeof(VP), 3);
@@ -2866,7 +2895,7 @@ public:
             encode_bf16_linear(enc, v_uf, vis_al_w1, v_tmp, l, DIM, 9u * D, true);
             mtl.barrier(enc);
             {
-                VitParams VP{l, DIM, H, n_vit_w, n_vit_h, n_llm_w, 0u, 1u, 1e-6f, 10000.0f, 0.125f};
+                VitParams VP{l, n_pad, DIM, H, n_vit_w, n_vit_h, n_llm_w, 0u, 1u, 1e-6f, 10000.0f, 0.125f};
                 mtl.set_pso(enc, PSO_vit_gelu_bias);
                 mtl.set_buf(enc, v_tmp, 0, 0); mtl.set_buf(enc, vis_al_b1, 0, 1);
                 mtl.set_buf(enc, v_xn, 0, 2); mtl.set_bytes(enc, &VP, sizeof(VP), 3);
@@ -2877,7 +2906,7 @@ public:
             encode_bf16_linear(enc, v_xn, vis_al_w2, v_tmp, l, DIM, DIM, true);
             mtl.barrier(enc);
             {
-                VitParams VP{l, DIM, H, n_vit_w, n_vit_h, n_llm_w, 0u, 1u, 1e-6f, 10000.0f, 0.125f};
+                VitParams VP{l, n_pad, DIM, H, n_vit_w, n_vit_h, n_llm_w, 0u, 1u, 1e-6f, 10000.0f, 0.125f};
                 mtl.set_pso(enc, PSO_vit_bias_add);
                 mtl.set_buf(enc, v_y2, 0, 0); mtl.set_buf(enc, v_tmp, 0, 1);
                 mtl.set_buf(enc, vis_al_b2, 0, 2); mtl.set_bytes(enc, &VP, sizeof(VP), 3);

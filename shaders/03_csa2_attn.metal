@@ -1269,3 +1269,74 @@ kernel void markov_add_gumbel_tg(
         tg_vals[tg] = bv; tg_idxs[tg] = bi;
     }
 }
+
+// Coupled Hashed Gumbel-Max DSpark Markov step 0 with top-3 runner-ups (for T>0 1-level tree!)
+kernel void markov_add_gumbel_top3_tg(
+    device const bfloat*   mk_emb    [[buffer(0)]],
+    device const bfloat*   mk_head   [[buffer(1)]],
+    device const int*      argmax    [[buffer(2)]],
+    device const float*    logits    [[buffer(3)]],
+    device const int*      short_map [[buffer(4)]],
+    device float*          tg_vals   [[buffer(5)]],
+    device uint*           tg_idxs   [[buffer(6)]],
+    constant GumbelParams& P         [[buffer(7)]],
+    uint tid   [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]],
+    uint tg    [[threadgroup_position_in_grid]]
+) {
+    threadgroup float e_sh[256];
+    const uint step = P.M;
+    const uint prev_tok = uint(argmax[step]);
+    device const bfloat* ep = mk_emb + ulong(prev_tok) * 256u;
+    e_sh[tid] = float(ep[tid]);
+    e_sh[tid + 128u] = float(ep[tid + 128u]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint base_v = tg * 128u + sg_id * 32u;
+    device const float* lrow = logits + ulong(step) * P.V;
+    float e0=e_sh[lane*8u+0u], e1=e_sh[lane*8u+1u], e2=e_sh[lane*8u+2u], e3=e_sh[lane*8u+3u];
+    float e4=e_sh[lane*8u+4u], e5=e_sh[lane*8u+5u], e6=e_sh[lane*8u+6u], e7=e_sh[lane*8u+7u];
+
+    const uint g = P.base_pos + step;
+    const uint rseed = lowbias32(P.seed_lo ^ (g * 0x9E3779B9u) ^ P.seed_hi);
+
+    float b0v = -1e30f, b1v = -1e30f, b2v = -1e30f;
+    uint  b0i = 0u, b1i = 0u, b2i = 0u;
+    for (uint r = 0u; r < 32u; ++r) {
+        uint v = base_v + r;
+        if (v < P.V) {
+            device const bfloat* hp = mk_head + ulong(v) * 256u + lane * 8u;
+            float4 h0 = float4(*reinterpret_cast<device const bfloat4*>(hp));
+            float4 h1 = float4(*reinterpret_cast<device const bfloat4*>(hp + 4u));
+            float raw_l = simd_sum(h0.x*e0+h0.y*e1+h0.z*e2+h0.w*e3 + h1.x*e4+h1.y*e5+h1.z*e6+h1.w*e7) + lrow[v];
+            if (lane == 0u) {
+                uint gid = (P.use_sl != 0u) ? uint(short_map[v]) : v;
+                float val = raw_l * P.inv_T + gumbel_noise_from_hash(rseed, gid);
+                if (val > b0v)      { b2v = b1v; b2i = b1i; b1v = b0v; b1i = b0i; b0v = val; b0i = v; }
+                else if (val > b1v) { b2v = b1v; b2i = b1i; b1v = val; b1i = v; }
+                else if (val > b2v) { b2v = val; b2i = v; }
+            }
+        }
+    }
+    threadgroup float sv[12]; threadgroup uint si[12];
+    if (lane == 0u) {
+        sv[sg_id*3u+0u] = b0v; si[sg_id*3u+0u] = b0i;
+        sv[sg_id*3u+1u] = b1v; si[sg_id*3u+1u] = b1i;
+        sv[sg_id*3u+2u] = b2v; si[sg_id*3u+2u] = b2i;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float t0v = -1e30f, t1v = -1e30f, t2v = -1e30f;
+        uint  t0i = 0u, t1i = 0u, t2i = 0u;
+        for (uint k = 0u; k < 12u; ++k) {
+            float v = sv[k]; uint idx = si[k];
+            if (v > t0v)      { t2v = t1v; t2i = t1i; t1v = t0v; t1i = t0i; t0v = v; t0i = idx; }
+            else if (v > t1v) { t2v = t1v; t2i = t1i; t1v = v; t1i = idx; }
+            else if (v > t2v) { t2v = v; t2i = idx; }
+        }
+        tg_vals[tg*3u+0u] = t0v; tg_idxs[tg*3u+0u] = t0i;
+        tg_vals[tg*3u+1u] = t1v; tg_idxs[tg*3u+1u] = t1i;
+        tg_vals[tg*3u+2u] = t2v; tg_idxs[tg*3u+2u] = t2i;
+    }
+}

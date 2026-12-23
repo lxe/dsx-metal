@@ -439,8 +439,8 @@ where
             } else {
                 5
             };
-            // 1-level speculative tree is active in greedy mode (exact argmax runner-up)
-            let want_tree = greedy && params.use_tree && b_draft == 5 && remaining >= 3;
+            // 1-level speculative tree is active in BOTH greedy AND Coupled Gumbel-Max (T>0, top_p=1.0)!
+            let want_tree = gpu_fast_path && params.use_tree && b_draft == 5 && remaining >= 3;
             let (drafts, conf, alts, alt_probs, d_ms) = eng.draft_mtp(
                 cur_tok,
                 cur_pos - 1,
