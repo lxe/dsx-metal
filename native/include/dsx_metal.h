@@ -97,6 +97,9 @@ void dsx_rollback_r2_tail(DsxEngine* eng, uint32_t accepted_idx, bool new_pos_is
 void dsx_commit_tree_alt(DsxEngine* eng, uint32_t alt_idx, int32_t alt_tok, uint32_t alt_pos, uint32_t trunk_len);
 
 // Sample token from slot (greedy if temperature <= 0, GPU/NEON Gumbel-Max if top_p >= 1.0, NEON top-p otherwise)
+void    dsx_set_gpu_sampler(DsxEngine* eng, float temperature, float min_p, uint64_t seed);
+int32_t dsx_verify_leviathan(DsxEngine* eng, const int32_t* drafts, uint32_t k_drafts,
+                             float temperature, float top_p, uint64_t* rng_state, uint32_t* out_accepted);
 int32_t dsx_sample_logits(DsxEngine* eng, uint32_t slot, float temperature, float top_p, uint64_t* rng_state);
 int32_t dsx_argmax_slot(const DsxEngine* eng, uint32_t slot);
 const float* dsx_logits_ptr(const DsxEngine* eng, uint32_t slot);

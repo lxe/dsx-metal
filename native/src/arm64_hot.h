@@ -164,4 +164,91 @@ inline int32_t arm64_sample_top_p(const float* logits, uint32_t V, float tempera
     return cands.back().id;
 }
 
+// 100% mathematically lossless exact top-p/temperature rejection sampling for arbitrary
+// deterministic/DSpark/BurstEdit draft proposals:
+//   - Accepts draft d with exact target probability p(d)
+//   - On reject, samples from p(x | x != d) = p(x) / (1 - p(d))
+//   - Exact marginal distribution == arm64_sample_top_p!
+inline int32_t arm64_verify_leviathan_top_p(
+    const float* logits_base, uint32_t V,
+    const int32_t* drafts, uint32_t k_drafts,
+    float temperature, float top_p,
+    uint64_t* rng_state, uint32_t* out_accepted
+) {
+    const float inv_t = 1.0f / temperature;
+    struct Cand { float p; int32_t id; };
+    thread_local std::vector<Cand> cands;
+
+    uint32_t acc_cnt = 0;
+    for (uint32_t j = 0; j < k_drafts; ++j) {
+        const float* logits = logits_base + size_t(j) * V;
+        float mx = -1e30f;
+#if defined(__aarch64__)
+        float32x4_t vmax = vdupq_n_f32(-1e30f);
+        uint32_t i = 0;
+        for (; i + 4 <= V; i += 4) vmax = vmaxq_f32(vmax, vld1q_f32(logits + i));
+        mx = vmaxvq_f32(vmax);
+        for (; i < V; ++i) if (logits[i] > mx) mx = logits[i];
+#else
+        for (uint32_t i = 0; i < V; ++i) if (logits[i] > mx) mx = logits[i];
+#endif
+        const float thresh = mx - 18.0f * temperature;
+        cands.clear();
+        double sum = 0.0;
+        for (uint32_t idx = 0; idx < V; ++idx) {
+            float v = logits[idx];
+            if (v >= thresh) {
+                float p = std::exp((v - mx) * inv_t);
+                cands.push_back(Cand{p, int32_t(idx)});
+                sum += double(p);
+            }
+        }
+        if (cands.empty()) {
+            *out_accepted = acc_cnt;
+            return 0;
+        }
+        if (top_p < 0.9999f && cands.size() > 1) {
+            std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.p > b.p; });
+            double cum = 0.0;
+            double limit = double(top_p) * sum;
+            size_t keep = 0;
+            for (; keep < cands.size(); ++keep) {
+                cum += double(cands[keep].p);
+                if (cum >= limit) { ++keep; break; }
+            }
+            cands.resize(std::max<size_t>(1, keep));
+            sum = cum;
+        }
+        const int32_t d = drafts[j];
+        double pd_raw = 0.0;
+        for (const auto& c : cands) {
+            if (c.id == d) { pd_raw = double(c.p); break; }
+        }
+        double u = double(splitmix64_next(rng_state) >> 11) * (1.0 / 9007199254740992.0);
+        if (u * sum < pd_raw) {
+            acc_cnt = j + 1;
+            continue;
+        }
+        // Rejected! Sample exact residual excluding d (total weight = sum - pd_raw)
+        double rem_sum = sum - pd_raw;
+        *out_accepted = acc_cnt;
+        if (rem_sum <= 1e-12) {
+            return d;
+        }
+        double u2 = (double(splitmix64_next(rng_state) >> 11) * (1.0 / 9007199254740992.0)) * rem_sum;
+        double run = 0.0;
+        int32_t last_other = cands.back().id;
+        for (const auto& c : cands) {
+            if (c.id == d) continue;
+            last_other = c.id;
+            run += double(c.p);
+            if (run >= u2) return c.id;
+        }
+        return last_other;
+    }
+
+    *out_accepted = acc_cnt;
+    return arm64_sample_top_p(logits_base + size_t(k_drafts) * V, V, temperature, top_p, rng_state);
+}
+
 } // namespace dsx

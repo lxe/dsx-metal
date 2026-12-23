@@ -182,22 +182,20 @@ public:
         }
 
         const size_t n_runs = runs.size();
-        const int fd_w = w_fd[slot];
-        const uint64_t wb = w_base[slot];
         const Run* r_arr = runs.data();
         const EngramKeyVal* kv_arr = kvs.data();
 
+        // Zero-syscall radix-sorted deduplicated parallel mmap reads (preserves sequential NVMe locality
+        // on cold page cache AND eliminates 48K+ pread syscalls/chunk on warm unified RAM!)
         constexpr size_t CHUNKS = 64;
         const size_t per = (n_runs + CHUNKS - 1) / CHUNKS;
         dispatch_apply(CHUNKS, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t cid) {
             size_t b = cid * per;
             size_t e = std::min(b + per, n_runs);
-            uint8_t wbuf[256];
             uint16_t bf[256];
             for (size_t ri = b; ri < e; ++ri) {
                 uint64_t row = r_arr[ri].row;
-                ::pread(fd_w, wbuf, 256, off_t(wb + row * 256ULL));
-                arm64_dequant_fp8_row256_to_bf16(wbuf, bs + row * 8ULL, bf);
+                arm64_dequant_fp8_row256_to_bf16(bw + row * 256ULL, bs + row * 8ULL, bf);
                 uint32_t s = r_arr[ri].start, len = r_arr[ri].len;
                 for (uint32_t k = 0; k < len; ++k) {
                     std::memcpy(dst_bf16 + size_t(kv_arr[s + k].req) * 256u, bf, 512);

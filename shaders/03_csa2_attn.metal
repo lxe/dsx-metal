@@ -611,7 +611,7 @@ kernel void csa2_sparse_attn_decode(
     uint cur_pos = is_leaf ? (P.start_pos + 1u) : (P.start_pos + m);
     uint win_start = (cur_pos + 1u > P.win_size) ? (cur_pos + 1u - P.win_size) : 0u;
     if (use_linear) win_start = max(win_start, P.win_base_pos);
-    uint win_mask = P.win_size - 1u;
+    uint win_mask = 255u; // 256-slot safe ring buffer (zero clobber on M<=128 speculative reject!)
 
     for (uint pos = win_start + sg; pos <= cur_pos; pos += 8u) {
         uint kv_slot = (is_leaf && pos == cur_pos) ? ((P.start_pos - P.win_base_pos) + m) : (use_linear ? (pos - P.win_base_pos) : (pos & win_mask));
@@ -744,7 +744,7 @@ kernel void csa2_qk_64x64_nax(
         if (ki < n_win) {
             uint pos = win_start + ki;
             kv_is_comp[tid] = 0;
-            kv_slot[tid] = int(P.is_prefill ? (pos - P.win_base_pos) : (pos & (P.win_size - 1u)));
+            kv_slot[tid] = int(P.is_prefill ? (pos - P.win_base_pos) : (pos & 255u));
         } else if (ki < total_k && P.topk_comp > 0u) {
             int ci = comp_idx[ulong(m) * P.topk_comp + (ki - n_win)];
             kv_is_comp[tid] = (ci >= 0) ? 1 : -1;
@@ -876,7 +876,7 @@ kernel void csa2_pv_64x64_nax(
         int kind = -1, slot = -1;
         if (ki < n_win) {
             uint pos = win_start + ki;
-            kind = 0; slot = int(P.is_prefill ? (pos - P.win_base_pos) : (pos & (P.win_size - 1u)));
+            kind = 0; slot = int(P.is_prefill ? (pos - P.win_base_pos) : (pos & 255u));
         } else if (ki < total_k && P.topk_comp > 0u) {
             slot = comp_idx[ulong(m) * P.topk_comp + (ki - n_win)];
             if (slot >= 0) kind = 1;
@@ -1211,5 +1211,61 @@ kernel void dspark_confidence_n(
         float tot = 0.0f;
         for (uint i = 0u; i < 8u; ++i) tot += sb[i];
         out_conf[m] = 1.0f / (1.0f + exp(-tot));
+    }
+}
+
+// Coupled Hashed Gumbel-Max DSpark Markov step (exact maximal coupling with target!)
+kernel void markov_add_gumbel_tg(
+    device const bfloat*   mk_emb    [[buffer(0)]],
+    device const bfloat*   mk_head   [[buffer(1)]],
+    device const int*      argmax    [[buffer(2)]],
+    device const float*    logits    [[buffer(3)]],
+    device const int*      short_map [[buffer(4)]],
+    device float*          tg_vals   [[buffer(5)]],
+    device uint*           tg_idxs   [[buffer(6)]],
+    constant GumbelParams& P         [[buffer(7)]], // M = step, V = V_cur, base_pos = start_pos+1
+    uint tid   [[thread_index_in_threadgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]],
+    uint tg    [[threadgroup_position_in_grid]]
+) {
+    threadgroup float e_sh[256];
+    const uint step = P.M;
+    const uint prev_tok = uint(argmax[step]);
+    device const bfloat* ep = mk_emb + ulong(prev_tok) * 256u;
+    e_sh[tid] = float(ep[tid]);
+    e_sh[tid + 128u] = float(ep[tid + 128u]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint base_v = tg * 128u + sg_id * 32u;
+    device const float* lrow = logits + ulong(step) * P.V;
+    float e0=e_sh[lane*8u+0u], e1=e_sh[lane*8u+1u], e2=e_sh[lane*8u+2u], e3=e_sh[lane*8u+3u];
+    float e4=e_sh[lane*8u+4u], e5=e_sh[lane*8u+5u], e6=e_sh[lane*8u+6u], e7=e_sh[lane*8u+7u];
+
+    const uint g = P.base_pos + step;
+    const uint rseed = lowbias32(P.seed_lo ^ (g * 0x9E3779B9u) ^ P.seed_hi);
+
+    float best_v = -1e30f; uint best_i = 0u;
+    for (uint r = 0u; r < 32u; ++r) {
+        uint v = base_v + r;
+        if (v < P.V) {
+            device const bfloat* hp = mk_head + ulong(v) * 256u + lane * 8u;
+            float4 h0 = float4(*reinterpret_cast<device const bfloat4*>(hp));
+            float4 h1 = float4(*reinterpret_cast<device const bfloat4*>(hp + 4u));
+            float raw_l = simd_sum(h0.x*e0+h0.y*e1+h0.z*e2+h0.w*e3 + h1.x*e4+h1.y*e5+h1.z*e6+h1.w*e7) + lrow[v];
+            if (lane == 0u) {
+                uint gid = (P.use_sl != 0u) ? uint(short_map[v]) : v;
+                float sc = raw_l * P.inv_T + gumbel_noise_from_hash(rseed, gid);
+                if (sc > best_v) { best_v = sc; best_i = v; }
+            }
+        }
+    }
+    threadgroup float sv[4]; threadgroup uint si[4];
+    if (lane == 0u) { sv[sg_id] = best_v; si[sg_id] = best_i; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float bv = sv[0]; uint bi = si[0];
+        for (uint s = 1u; s < 4u; ++s) if (sv[s] > bv) { bv = sv[s]; bi = si[s]; }
+        tg_vals[tg] = bv; tg_idxs[tg] = bi;
     }
 }

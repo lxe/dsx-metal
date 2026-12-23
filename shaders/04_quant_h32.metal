@@ -45,7 +45,7 @@ inline uint nearest_q4g(float u) {
 }
 
 inline void quantize_block32_q4g(
-    float v_raw, uint lane,
+    float v_raw, uint lane, float unshrink,
     device uchar* out_q16, device half* out_s
 ) {
     float v = fwht32_lane1(v_raw, lane);
@@ -65,6 +65,15 @@ inline void quantize_block32_q4g(
     float num = simd_sum(v * c);
     float den = simd_sum(c * c);
     float final_sc = (den > 1e-12f) ? (num / den) : sc;
+    // Basalt UNSHRINK variance-preserving scale correction (configurable alpha via P.M float bits)
+    if (unshrink > 0.0f && final_sc > 1e-12f && num > 1e-12f) {
+        float ww = simd_sum(v * v);
+        float wr = final_sc * num;
+        if (ww > wr) {
+            float full_un = sqrt(ww / wr);
+            final_sc *= (1.0f + unshrink * (full_un - 1.0f));
+        }
+    }
 
     uint q_hi = simd_shuffle_down(q, 1u);
     if ((lane & 1u) == 0u) {
@@ -93,7 +102,7 @@ kernel void quantize_fp8_to_qh4(
     float sc_fp8 = decode_e8m0(S_fp8[ulong(row >> 5) * Kb + blk]);
     float v = FP8_LUT_F[W_fp8[ulong(row) * P.K + blk * 32u + lane]] * sc_fp8;
     quantize_block32_q4g(
-        v, lane,
+        v, lane, as_type<float>(P.M),
         W_qh4 + ulong(row) * (P.K >> 1) + blk * 16u,
         S_qh4 + ulong(row) * Kb + blk
     );
@@ -112,7 +121,7 @@ kernel void quantize_bf16_to_qh4(
     if (row >= P.N || blk >= Kb) return;
     float v = float(W_bf16[ulong(row) * P.K + blk * 32u + lane]);
     quantize_block32_q4g(
-        v, lane,
+        v, lane, as_type<float>(P.M),
         W_qh4 + ulong(row) * (P.K >> 1) + blk * 16u,
         S_qh4 + ulong(row) * Kb + blk
     );
@@ -457,24 +466,18 @@ inline void qh4_gemv_impl(
                 qv[r]  = *reinterpret_cast<device const uchar4*>(wp[r] + bo);
                 scv[r] = float(sp[r][sb]);
             }
-            float4 xl[M_S];
-            #pragma unroll
-            for (uint m = 0u; m < M_S; ++m)
-                xl[m] = float4(*reinterpret_cast<device const bfloat4*>(X + ulong(m) * K + k));
             #pragma unroll
             for (uint r = 0u; r < ROWS; ++r) {
-                float4 w = decode_q4g_4(qv[r].x, qv[r].y) * scv[r];
+                float4 wl = decode_q4g_4(qv[r].x, qv[r].y);
+                float4 wh = decode_q4g_4(qv[r].z, qv[r].w);
+                float sc = scv[r];
                 #pragma unroll
-                for (uint m = 0u; m < M_S; ++m) acc[r][m] += dot(xl[m], w);
-            }
-            #pragma unroll
-            for (uint m = 0u; m < M_S; ++m)
-                xl[m] = float4(*reinterpret_cast<device const bfloat4*>(X + ulong(m) * K + k + 4u));
-            #pragma unroll
-            for (uint r = 0u; r < ROWS; ++r) {
-                float4 w = decode_q4g_4(qv[r].z, qv[r].w) * scv[r];
-                #pragma unroll
-                for (uint m = 0u; m < M_S; ++m) acc[r][m] += dot(xl[m], w);
+                for (uint m = 0u; m < M_S; ++m) {
+                    device const bfloat* xp = X + ulong(m) * K + k;
+                    float4 xl = float4(*reinterpret_cast<device const bfloat4*>(xp));
+                    float4 xh = float4(*reinterpret_cast<device const bfloat4*>(xp + 4u));
+                    acc[r][m] += (dot(xl, wl) + dot(xh, wh)) * sc;
+                }
             }
         }
     }
@@ -833,12 +836,12 @@ kernel void qh4_head_m1_fast_argmax(
             {
                 uchar4 q = *reinterpret_cast<device const uchar4*>(w0 + bo);
                 float sc = float(s0[sb]);
-                a0 += dot(xl, decode_q4g_4(q.x, q.y) * sc) + dot(xh, decode_q4g_4(q.z, q.w) * sc);
+                a0 += (dot(xl, decode_q4g_4(q.x, q.y)) + dot(xh, decode_q4g_4(q.z, q.w))) * sc;
             }
             {
                 uchar4 q = *reinterpret_cast<device const uchar4*>(w1 + bo);
                 float sc = float(s1[sb]);
-                a1 += dot(xl, decode_q4g_4(q.x, q.y) * sc) + dot(xh, decode_q4g_4(q.z, q.w) * sc);
+                a1 += (dot(xl, decode_q4g_4(q.x, q.y)) + dot(xh, decode_q4g_4(q.z, q.w))) * sc;
             }
         }
     }
@@ -880,14 +883,14 @@ inline void qh4_head_fast_argmax_multi_impl(
             uint k = kb + lk, bo = (kb >> 1) + lb, sb = (kb >> 5) + lsb;
             uchar4 q = *reinterpret_cast<device const uchar4*>(wp + bo);
             float sc = float(sp[sb]);
-            float4 wl = decode_q4g_4(q.x, q.y) * sc;
-            float4 wh = decode_q4g_4(q.z, q.w) * sc;
+            float4 wl = decode_q4g_4(q.x, q.y);
+            float4 wh = decode_q4g_4(q.z, q.w);
             #pragma unroll
             for (uint m = 0u; m < M_S; ++m) {
                 device const bfloat* xp = X + ulong(m) * K + k;
                 float4 xl = float4(*reinterpret_cast<device const bfloat4*>(xp));
                 float4 xh = float4(*reinterpret_cast<device const bfloat4*>(xp + 4u));
-                acc[m] += dot(xl, wl) + dot(xh, wh);
+                acc[m] += (dot(xl, wl) + dot(xh, wh)) * sc;
             }
         }
     }
@@ -991,6 +994,74 @@ kernel void qh4_gemm_prefill_nax_64x128(
         uint r = idx >> 7, c = idx & 127u;
         if (m_base + r < P.M && n_base + c < P.N)
             Y[ulong(m_base + r) * P.N + (n_base + c)] = bfloat(scratch[idx]);
+    }
+}
+
+// Wide BurstEdit (M=13..64) Metal 4.1 NAX QH4 LM Head writing float32 logits in 1 single pass!
+kernel void qh4_gemm_prefill_nax_64x128_f32(
+    device const bfloat* X_h [[buffer(0)]],
+    device const uchar*  W   [[buffer(1)]],
+    device const half*   S   [[buffer(2)]],
+    device float*        Y   [[buffer(3)]],
+    constant GemmParams& P   [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg [[threadgroup_position_in_grid]]
+) {
+    constexpr int BM = 64, BN = 128, BK = 32;
+    const uint m_base = tg.y * uint(BM), n_base = tg.x * uint(BN);
+    if (m_base >= P.M || n_base >= P.N) return;
+    const uint K = P.K, Kh = K >> 1, Kb = K >> 5;
+
+    threadgroup float scratch[BM * BN];
+    threadgroup bfloat* As = reinterpret_cast<threadgroup bfloat*>(scratch);
+    threadgroup bfloat* Bs = As + BM * BK;
+
+    constexpr auto desc = matmul2d_descriptor(BM, BN, BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<8>> op;
+    auto tA = tensor<threadgroup bfloat, extents<int32_t, BK, BM>, tensor_inline>(As, extents<int32_t, BK, BM>());
+    auto tB = tensor<threadgroup bfloat, extents<int32_t, BK, BN>, tensor_inline>(Bs, extents<int32_t, BK, BN>());
+    auto c_acc = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    #pragma unroll
+    for (unsigned short i = 0; i < c_acc.get_capacity(); ++i) c_acc[i] = 0.0f;
+
+    const uint a_row = tid >> 2, a_col = (tid & 3u) * 8u;
+    const uint b_row0 = tid >> 1, b_col = (tid & 1u) * 16u;
+    const uint gm = m_base + a_row, gn = n_base + b_row0;
+
+    for (uint kb = 0u; kb < K; kb += uint(BK)) {
+        threadgroup bfloat* da = As + a_row * BK + a_col;
+        if (gm < P.M) {
+            *reinterpret_cast<threadgroup uint4*>(da) = *reinterpret_cast<device const uint4*>(X_h + ulong(gm) * K + kb + a_col);
+        } else {
+            *reinterpret_cast<threadgroup uint4*>(da) = uint4(0);
+        }
+        threadgroup bfloat* db = Bs + b_row0 * BK + b_col;
+        if (gn < P.N) {
+            float sc = float(S[ulong(gn) * Kb + (kb >> 5)]);
+            device const uchar* wp = W + ulong(gn) * Kh + (kb >> 1) + (b_col >> 1);
+            uchar4 q0 = *reinterpret_cast<device const uchar4*>(wp + 0u);
+            uchar4 q1 = *reinterpret_cast<device const uchar4*>(wp + 4u);
+            *reinterpret_cast<threadgroup bfloat4*>(db + 0u)  = bfloat4(decode_q4g_4(q0.x, q0.y) * sc);
+            *reinterpret_cast<threadgroup bfloat4*>(db + 4u)  = bfloat4(decode_q4g_4(q0.z, q0.w) * sc);
+            *reinterpret_cast<threadgroup bfloat4*>(db + 8u)  = bfloat4(decode_q4g_4(q1.x, q1.y) * sc);
+            *reinterpret_cast<threadgroup bfloat4*>(db + 12u) = bfloat4(decode_q4g_4(q1.z, q1.w) * sc);
+        } else {
+            *reinterpret_cast<threadgroup uint4*>(db + 0u) = uint4(0);
+            *reinterpret_cast<threadgroup uint4*>(db + 8u) = uint4(0);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        op.run(tA, tB, c_acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    auto tC = tensor<threadgroup float, extents<int32_t, BN, BM>, tensor_inline>(scratch, extents<int32_t, BN, BM>());
+    c_acc.store(tC);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = tid; idx < uint(BM * BN); idx += 256u) {
+        uint r = idx >> 7, c = idx & 127u;
+        if (m_base + r < P.M && n_base + c < P.N)
+            Y[ulong(m_base + r) * P.N + (n_base + c)] = scratch[idx];
     }
 }
 

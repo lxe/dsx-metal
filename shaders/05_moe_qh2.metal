@@ -168,6 +168,16 @@ kernel void quantize_mxfp4_to_qh3(
     float num = simd_sum(v * c);
     float den = simd_sum(c * c);
     float final_sc = (den > 1e-12f) ? (num / den) : sc;
+    // Basalt UNSHRINK variance-preserving scale correction on QH3 w2 (alpha via P.swiglu_limit; QH2 stays pure MMSE!)
+    float unshrink = P.swiglu_limit;
+    if (unshrink > 0.0f && final_sc > 1e-12f && num > 1e-12f) {
+        float ww = simd_sum(v * v);
+        float wr = final_sc * num;
+        if (ww > wr) {
+            float full_un = sqrt(ww / wr);
+            final_sc *= (1.0f + unshrink * (full_un - 1.0f));
+        }
+    }
 
     uint q1 = simd_shuffle_down(q, 1u);
     uint q2 = simd_shuffle_down(q, 2u);
@@ -325,6 +335,7 @@ kernel void qh2_moe_w2_reduce_add_shared_m1(
     }
 }
 
+// 4-SG Split-K QH3 w2_reduce_add_shared_m1 (grid.x = N = 5120 -> saturates all 80 M5 Ultra cores!)
 kernel void qh3_moe_w2_reduce_add_shared_m1(
     device const bfloat* mid      [[buffer(0)]],
     device const uchar*  W2       [[buffer(1)]], device const half* S2 [[buffer(2)]],
@@ -336,17 +347,18 @@ kernel void qh3_moe_w2_reduce_add_shared_m1(
     uint sg   [[simdgroup_index_in_threadgroup]],
     uint2 tg  [[threadgroup_position_in_grid]]
 ) {
-    const uint row0 = tg.x * 8u + sg * 2u;
+    const uint row = tg.x;
     const uint m = tg.y;
-    if (row0 >= P.N || m >= P.M) return;
+    if (row >= P.N || m >= P.M) return;
     const uint K = P.K, Kb = K >> 5, K3u = Kb * 3u;
-    const uint r1 = min(row0 + 1u, P.N - 1u);
     device const uint* W2u = reinterpret_cast<device const uint*>(W2);
 
-    float a0 = 0.0f, a1 = 0.0f;
-    const uint lk = lane * 8u, lsb = lane >> 2, sub4 = lane & 3u;
+    const uint k_start = (sg * 32u + lane) * 8u;
+    const uint sub4 = lane & 3u;
     const uint w_off = (sub4 * 3u) >> 2, sh = (sub4 * 24u) & 31u;
     const bool two_w = (sub4 == 1u || sub4 == 2u);
+
+    float total = 0.0f;
     for (uint e_i = 0u; e_i < P.topk; ++e_i) {
         uint pid = m * P.topk + e_i;
         uint exp_id = pair_exp[pid];
@@ -354,27 +366,25 @@ kernel void qh3_moe_w2_reduce_add_shared_m1(
         ulong ew = ulong(exp_id) * ulong(P.N) * K3u;
         ulong es = ulong(exp_id) * ulong(P.N) * Kb;
         device const bfloat* mp = mid + ulong(pid) * K;
-        device const uint* w0 = W2u + ew + ulong(row0) * K3u, *w1 = W2u + ew + ulong(r1) * K3u;
-        device const half* s0 = S2 + es + ulong(row0) * Kb, *s1 = S2 + es + ulong(r1) * Kb;
-        for (uint kb = 0u; kb < K; kb += 256u) {
-            uint k = kb + lk, sb = (kb >> 5) + lsb;
+        device const uint* wp = W2u + ew + ulong(row) * K3u;
+        device const half* sp = S2 + es + ulong(row) * Kb;
+        float acc = 0.0f;
+        for (uint k = k_start; k < K; k += 1024u) {
+            uint sb = k >> 5;
             half4 mlo = half4(*reinterpret_cast<device const bfloat4*>(mp + k));
             half4 mhi = half4(*reinterpret_cast<device const bfloat4*>(mp + k + 4u));
-            {
-                half4 wa, wb; decode_q3g_8_blk_h(w0 + sb * 3u, w_off, sh, two_w, wa, wb);
-                a0 += float(dot(mlo, wa) + dot(mhi, wb)) * float(s0[sb]);
-            }
-            {
-                half4 wa, wb; decode_q3g_8_blk_h(w1 + sb * 3u, w_off, sh, two_w, wa, wb);
-                a1 += float(dot(mlo, wa) + dot(mhi, wb)) * float(s1[sb]);
-            }
+            half4 wa, wb;
+            decode_q3g_8_blk_h(wp + sb * 3u, w_off, sh, two_w, wa, wb);
+            acc += float(dot(mlo, wa) + dot(mhi, wb)) * float(sp[sb]);
         }
+        total += simd_sum(acc);
     }
-    float sa0 = simd_sum(a0), sa1 = simd_sum(a1);
-    if (lane == 0u) {
-        Out[ulong(m) * P.N + row0] = bfloat(sa0 + float(shared_y[ulong(m) * P.N + row0]));
-        if (row0 + 1u < P.N)
-            Out[ulong(m) * P.N + r1] = bfloat(sa1 + float(shared_y[ulong(m) * P.N + r1]));
+    threadgroup float sg_part[4];
+    if (lane == 0u) sg_part[sg] = total;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && lane == 0u) {
+        float sum = sg_part[0] + sg_part[1] + sg_part[2] + sg_part[3];
+        Out[ulong(m) * P.N + row] = bfloat(sum + float(shared_y[ulong(m) * P.N + row]));
     }
 }
 
@@ -774,18 +784,18 @@ inline void qh2_grouped_w13_nax_impl(
         threadgroup bfloat* d1 = B1s + b_row * BK + b_col;
         threadgroup bfloat* d3 = B3s + b_row * BK + b_col;
         if (gn < P.N) {
-            float sc1 = float(S1[es + ulong(gn) * Kb + (kb >> 5)]);
-            float sc3 = float(S3[es + ulong(gn) * Kb + (kb >> 5)]);
+            half sc1 = S1[es + ulong(gn) * Kb + (kb >> 5)];
+            half sc3 = S3[es + ulong(gn) * Kb + (kb >> 5)];
             uchar4 q1 = *reinterpret_cast<device const uchar4*>(W1 + ew + ulong(gn) * Kq + (kb >> 2) + (b_col >> 2));
             uchar4 q3 = *reinterpret_cast<device const uchar4*>(W3 + ew + ulong(gn) * Kq + (kb >> 2) + (b_col >> 2));
-            *reinterpret_cast<threadgroup bfloat4*>(d1 + 0u)  = bfloat4(decode_q2g_4_alu(q1.x) * sc1);
-            *reinterpret_cast<threadgroup bfloat4*>(d1 + 4u)  = bfloat4(decode_q2g_4_alu(q1.y) * sc1);
-            *reinterpret_cast<threadgroup bfloat4*>(d1 + 8u)  = bfloat4(decode_q2g_4_alu(q1.z) * sc1);
-            *reinterpret_cast<threadgroup bfloat4*>(d1 + 12u) = bfloat4(decode_q2g_4_alu(q1.w) * sc1);
-            *reinterpret_cast<threadgroup bfloat4*>(d3 + 0u)  = bfloat4(decode_q2g_4_alu(q3.x) * sc3);
-            *reinterpret_cast<threadgroup bfloat4*>(d3 + 4u)  = bfloat4(decode_q2g_4_alu(q3.y) * sc3);
-            *reinterpret_cast<threadgroup bfloat4*>(d3 + 8u)  = bfloat4(decode_q2g_4_alu(q3.z) * sc3);
-            *reinterpret_cast<threadgroup bfloat4*>(d3 + 12u) = bfloat4(decode_q2g_4_alu(q3.w) * sc3);
+            *reinterpret_cast<threadgroup bfloat4*>(d1 + 0u)  = bfloat4(decode_q2g_4_pair_h(q1.x) * sc1);
+            *reinterpret_cast<threadgroup bfloat4*>(d1 + 4u)  = bfloat4(decode_q2g_4_pair_h(q1.y) * sc1);
+            *reinterpret_cast<threadgroup bfloat4*>(d1 + 8u)  = bfloat4(decode_q2g_4_pair_h(q1.z) * sc1);
+            *reinterpret_cast<threadgroup bfloat4*>(d1 + 12u) = bfloat4(decode_q2g_4_pair_h(q1.w) * sc1);
+            *reinterpret_cast<threadgroup bfloat4*>(d3 + 0u)  = bfloat4(decode_q2g_4_pair_h(q3.x) * sc3);
+            *reinterpret_cast<threadgroup bfloat4*>(d3 + 4u)  = bfloat4(decode_q2g_4_pair_h(q3.y) * sc3);
+            *reinterpret_cast<threadgroup bfloat4*>(d3 + 8u)  = bfloat4(decode_q2g_4_pair_h(q3.z) * sc3);
+            *reinterpret_cast<threadgroup bfloat4*>(d3 + 12u) = bfloat4(decode_q2g_4_pair_h(q3.w) * sc3);
         } else {
             *reinterpret_cast<threadgroup uint4*>(d1 + 0u) = uint4(0);
             *reinterpret_cast<threadgroup uint4*>(d1 + 8u) = uint4(0);
@@ -874,12 +884,12 @@ kernel void qh2_grouped_w2_nax_32(
         }
         threadgroup bfloat* db = Bs + b_row * BK + b_col;
         if (gn < P.N) {
-            float sc = float(S2[es + ulong(gn) * Kb + (kb >> 5)]);
+            half sc = S2[es + ulong(gn) * Kb + (kb >> 5)];
             uchar4 q = *reinterpret_cast<device const uchar4*>(W2 + ew + ulong(gn) * Kq + (kb >> 2) + (b_col >> 2));
-            *reinterpret_cast<threadgroup bfloat4*>(db + 0u)  = bfloat4(decode_q2g_4_alu(q.x) * sc);
-            *reinterpret_cast<threadgroup bfloat4*>(db + 4u)  = bfloat4(decode_q2g_4_alu(q.y) * sc);
-            *reinterpret_cast<threadgroup bfloat4*>(db + 8u)  = bfloat4(decode_q2g_4_alu(q.z) * sc);
-            *reinterpret_cast<threadgroup bfloat4*>(db + 12u) = bfloat4(decode_q2g_4_alu(q.w) * sc);
+            *reinterpret_cast<threadgroup bfloat4*>(db + 0u)  = bfloat4(decode_q2g_4_pair_h(q.x) * sc);
+            *reinterpret_cast<threadgroup bfloat4*>(db + 4u)  = bfloat4(decode_q2g_4_pair_h(q.y) * sc);
+            *reinterpret_cast<threadgroup bfloat4*>(db + 8u)  = bfloat4(decode_q2g_4_pair_h(q.z) * sc);
+            *reinterpret_cast<threadgroup bfloat4*>(db + 12u) = bfloat4(decode_q2g_4_pair_h(q.w) * sc);
         } else {
             *reinterpret_cast<threadgroup uint4*>(db + 0u) = uint4(0);
             *reinterpret_cast<threadgroup uint4*>(db + 8u) = uint4(0);
@@ -940,12 +950,13 @@ kernel void qh3_grouped_w2_nax_32(
         }
         threadgroup bfloat* db = Bs + b_row * BK + b_col;
         if (gn < P.N) {
-            float sc = float(S2[es + ulong(gn) * Kb + (kb >> 5)]);
+            half sc = S2[es + ulong(gn) * Kb + (kb >> 5)];
             device const uint* blk3 = W2u + ew + ulong(gn) * K3u + (kb >> 5) * 3u;
             uint s0 = (b_col >> 3);
-            float4 w0, w1, w2, w3;
-            decode_q3g_8_blk(blk3, s0,      w0, w1);
-            decode_q3g_8_blk(blk3, s0 + 1u, w2, w3);
+            half4 w0, w1, w2, w3;
+            decode_q3g_8_blk_h(blk3, (s0 * 3u) >> 2, (s0 * 24u) & 31u, (s0 == 1u || s0 == 2u), w0, w1);
+            uint s1 = s0 + 1u;
+            decode_q3g_8_blk_h(blk3, (s1 * 3u) >> 2, (s1 * 24u) & 31u, (s1 == 1u || s1 == 2u), w2, w3);
             *reinterpret_cast<threadgroup bfloat4*>(db + 0u)  = bfloat4(w0 * sc);
             *reinterpret_cast<threadgroup bfloat4*>(db + 4u)  = bfloat4(w1 * sc);
             *reinterpret_cast<threadgroup bfloat4*>(db + 8u)  = bfloat4(w2 * sc);

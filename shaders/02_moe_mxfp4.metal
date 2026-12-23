@@ -132,7 +132,8 @@ kernel void moe_gate_select_topk(
         uint min_rk = (P.swift_thresh >= 0.78f) ? 3u : 4u;
         for (uint k = 0u; k < P.topk; ++k) {
             bool k_ok = true;
-            if (P.swift_thresh > 0.0f && P.topk == 6u && k >= min_rk && top_s[k] < P.swift_thresh * top_s[0]) {
+            // Protect anchor token m == 0 when verifying/decoding (M <= 128) so M=1 & BurstEdit anchor match exact Top-6!
+            if ((m > 0u || P.M > 128u) && P.swift_thresh > 0.0f && P.topk == 6u && k >= min_rk && top_s[k] < P.swift_thresh * top_s[0]) {
                 k_ok = false;
             }
             keep[k] = k_ok;
@@ -225,16 +226,17 @@ kernel void moe_gate_select_and_dedup(
             u_cnt[slot] += 1u;
         }
 
-        // Verify-Consensus Singleton-Tail Swift Pruning:
+        // SafeHighK Verify-Consensus Singleton-Tail Swift Pruning:
+        // Anchor token (t == 0) is ALWAYS 100% exact Top-6 (zero KV poisoning!).
         // Shared experts (u_cnt >= 2) are ALWAYS kept (0 extra BW!).
-        // Only prune singleton (u_cnt == 1) rank >= 4 tail experts below swift_thresh * s0!
+        // Only prune singleton (u_cnt == 1) draft tail experts below swift_thresh * s0!
         uint min_rk = (P.swift_thresh >= 1.02f) ? 2u : ((P.swift_thresh >= 0.78f) ? 3u : 4u);
         for (uint t = 0u; t < P.M; ++t) tok_denom[t] = 1e-20f;
         for (uint i = 0u; i < npairs; ++i) {
             uint t = i / P.topk;
             uint rk = i - t * P.topk;
             uint keep = 1u;
-            if (P.swift_thresh > 0.0f && P.topk == 6u && rk >= min_rk && u_cnt[p_slot[i]] == 1u
+            if (t > 0u && P.swift_thresh > 0.0f && P.topk == 6u && rk >= min_rk && u_cnt[p_slot[i]] == 1u
                 && tg_s[i] < P.swift_thresh * tg_s0[t]) {
                 keep = 0u;
             }

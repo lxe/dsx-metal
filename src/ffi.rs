@@ -94,6 +94,16 @@ unsafe extern "C" {
         alt_pos: u32,
         trunk_len: u32,
     );
+    fn dsx_set_gpu_sampler(eng: *mut RawDsxEngine, temperature: f32, min_p: f32, seed: u64);
+    fn dsx_verify_leviathan(
+        eng: *mut RawDsxEngine,
+        drafts: *const i32,
+        k_drafts: u32,
+        temperature: f32,
+        top_p: f32,
+        rng_state: *mut u64,
+        out_accepted: *mut u32,
+    ) -> i32;
     fn dsx_sample_logits(
         eng: *mut RawDsxEngine,
         slot: u32,
@@ -286,6 +296,32 @@ impl DsxEngine {
 
     pub fn commit_tree_alt(&mut self, alt_idx: u32, alt_tok: i32, alt_pos: u32, trunk_len: u32) {
         unsafe { dsx_commit_tree_alt(self.raw, alt_idx, alt_tok, alt_pos, trunk_len) };
+    }
+
+    pub fn set_gpu_sampler(&mut self, temperature: f32, min_p: f32, seed: u64) {
+        unsafe { dsx_set_gpu_sampler(self.raw, temperature, min_p, seed) };
+    }
+
+    pub fn verify_leviathan(
+        &mut self,
+        drafts: &[i32],
+        temperature: f32,
+        top_p: f32,
+        rng: &mut u64,
+    ) -> (usize, i32) {
+        let mut accepted = 0u32;
+        let bonus = unsafe {
+            dsx_verify_leviathan(
+                self.raw,
+                drafts.as_ptr(),
+                drafts.len() as u32,
+                temperature,
+                top_p,
+                rng,
+                &mut accepted,
+            )
+        };
+        (accepted as usize, bonus)
     }
 
     pub fn sample_logits(&mut self, slot: u32, temperature: f32, top_p: f32, rng: &mut u64) -> i32 {

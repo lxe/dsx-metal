@@ -30,6 +30,7 @@ use tokenizers::Tokenizer;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
+use crate::burst::{json_escape_shadow, prefix_lines_shadow};
 use crate::ffi::DsxEngine;
 use crate::generate::{EOS_TOKEN_ID, GenParams, run_generation_with_ready};
 
@@ -56,6 +57,7 @@ pub struct ServerState {
     pub ctx_limit: u32,
     pub default_dspark: bool,
     pub default_ced: bool,
+    pub default_burst_edit: bool,
     pub webui_dir: Option<PathBuf>,
     pub telemetry: Arc<Mutex<LiveTelemetry>>,
 }
@@ -202,6 +204,59 @@ where
         .as_ref()
         .and_then(|v| v.get("temperature").and_then(|t| t.as_f64()))
         .map(|t| t as f32);
+    let caller_top_p: Option<f32> = body_val
+        .as_ref()
+        .and_then(|v| v.get("top_p").and_then(|t| t.as_f64()))
+        .map(|t| t as f32);
+    let caller_min_p: f32 = body_val
+        .as_ref()
+        .and_then(|v| v.get("min_p").and_then(|t| t.as_f64()))
+        .map(|t| t as f32)
+        .unwrap_or(0.0);
+    let prediction_text: Option<String> = body_val.as_ref().and_then(|v| {
+        let p = v.get("prediction")?;
+        if let Some(s) = p.as_str() {
+            return Some(s.to_string());
+        }
+        if let Some(c) = p.get("content") {
+            if let Some(s) = c.as_str() {
+                return Some(s.to_string());
+            }
+            if let Some(arr) = c.as_array() {
+                let mut out = String::new();
+                for item in arr {
+                    if let Some(t) = item.get("text").and_then(|x| x.as_str()) {
+                        out.push_str(t);
+                    }
+                }
+                if !out.is_empty() {
+                    return Some(out);
+                }
+            }
+        }
+        None
+    });
+    // Extract raw text from recent large user/tool messages for lazy JSON-escaped & unified-diff shadow views
+    let shadow_source_text: String = if state.default_burst_edit {
+        let mut buf = String::new();
+        if let Some(msgs) = body_val.as_ref().and_then(|v| v.get("messages").and_then(|m| m.as_array())) {
+            for m in msgs.iter().rev().take(6) {
+                let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("");
+                if role != "user" && role != "tool" {
+                    continue;
+                }
+                if let Some(s) = m.get("content").and_then(|c| c.as_str()) {
+                    if s.len() >= 256 && buf.len() < 48_000 {
+                        buf.push_str(s);
+                        buf.push('\n');
+                    }
+                }
+            }
+        }
+        buf
+    } else {
+        String::new()
+    };
     if emit_llama_timings {
         if let Some(obj) = body_val.as_mut().and_then(|v| v.as_object_mut()) {
             // llama.cpp WebUI sends max_tokens: -1 / seed: -1 for "unlimited / random"
@@ -242,11 +297,46 @@ where
         Ok(m) => m,
         Err(e) => return error_response(e),
     };
-    // Preserve explicit caller temperature (default 0.0 -> fast DSpark) instead of deepseek-recipe's forced 1.0
+    // Respect explicit caller temperature & top_p (default T=1.0, top_p=1.0 -> full GPU Coupled Gumbel-Max DSpark!)
     let temperature = caller_temp.unwrap_or(0.0);
-    let top_p = req.inference_options.top_p.unwrap_or(0.95);
+    let top_p = caller_top_p.unwrap_or_else(|| {
+        if temperature > 1e-4 {
+            1.0
+        } else {
+            req.inference_options.top_p.unwrap_or(1.0)
+        }
+    });
     let seed = req.inference_options.seed.unwrap_or(42);
     let stream_mode = req.stream;
+
+    let mut prediction = Vec::new();
+    let mut prediction_esc = Vec::new();
+    if let Some(ref ptxt) = prediction_text {
+        if let Ok(enc) = state.tokenizer.encode(ptxt.as_str(), false) {
+            prediction = enc.get_ids().iter().map(|&x| x as i32).collect();
+        }
+        let esc = json_escape_shadow(ptxt);
+        if let Ok(enc) = state.tokenizer.encode(esc.as_str(), false) {
+            prediction_esc = enc.get_ids().iter().map(|&x| x as i32).collect();
+        }
+    }
+    let mut shadow_views: Vec<Vec<i32>> = Vec::new();
+    if state.default_burst_edit && !shadow_source_text.is_empty() {
+        let esc = json_escape_shadow(&shadow_source_text);
+        if let Ok(e) = state.tokenizer.encode(esc.as_str(), false) {
+            let ids: Vec<i32> = e.get_ids().iter().map(|&x| x as i32).collect();
+            if ids.len() >= 16 {
+                shadow_views.push(ids);
+            }
+        }
+        let plus = prefix_lines_shadow(&shadow_source_text, '+');
+        if let Ok(e) = state.tokenizer.encode(plus.as_str(), false) {
+            let ids: Vec<i32> = e.get_ids().iter().map(|&x| x as i32).collect();
+            if ids.len() >= 16 {
+                shadow_views.push(ids);
+            }
+        }
+    }
 
     let req_id = gen_request_id();
     let model = state.model_name.clone();
@@ -259,12 +349,18 @@ where
         max_tokens,
         temperature,
         top_p,
+        min_p: caller_min_p,
         seed,
         use_dspark: state.default_dspark,
         use_tree: state.default_dspark,
         use_ngram: true,
+        burst_edit: state.default_burst_edit,
         use_prefix_cache: true,
         ced_prefill: state.default_ced,
+        prediction,
+        prediction_esc,
+        shadow_views,
+        ..Default::default()
     };
 
     let req_id_bg = req_id.clone();

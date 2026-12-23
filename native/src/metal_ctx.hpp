@@ -59,6 +59,7 @@ namespace dsx {
     X(bf16_head_fast_argmax_m11) X(bf16_head_fast_argmax_m12) \
     X(reduce_tg_argmax_multi) \
     X(logits_argmax) \
+    X(logits_sample_gumbel_minp) \
     X(moe_gate_scores_multi) \
     X(moe_gate_select_topk) \
     X(moe_gate_select_and_dedup) \
@@ -92,6 +93,7 @@ namespace dsx {
     X(csa2_pv_64x64_nax) \
     X(dspark_attn) \
     X(markov_add_argmax_tg) \
+    X(markov_add_gumbel_tg) \
     X(markov_add_top3_tg) \
     X(reduce_tg_argmax_step) \
     X(reduce_tg_top3_step) \
@@ -124,6 +126,7 @@ namespace dsx {
     X(qh4_head_fast_argmax_m8) X(qh4_head_fast_argmax_m9) X(qh4_head_fast_argmax_m10) \
     X(qh4_head_fast_argmax_m11) X(qh4_head_fast_argmax_m12) \
     X(qh4_gemm_prefill_nax_64x128) \
+    X(qh4_gemm_prefill_nax_64x128_f32) \
     X(qh4_gemm_prefill_nax_64x64) \
     X(qh4_wo_a_prefill_nax) \
     X(qh4_shared_w13_prefill_nax) \

@@ -1,6 +1,7 @@
 //! dsx-metal — Bare-metal Rust + Metal 4.1 NAX inference engine for DeepSeek-V4.1-Flash-1214
 //! on Apple M5 Ultra (512 GiB Unified Memory).
 
+mod burst;
 mod engram;
 mod ffi;
 mod generate;
@@ -67,6 +68,10 @@ struct Cli {
     /// Turbo preset (high-quality M5 Ultra speedup): --quant-dense --moe-quant qh25 --swift-k 0.90
     #[arg(long, default_value_t = false)]
     turbo: bool,
+
+    /// Disable wide M<=128 Burst Speculative Editing (enabled by default)
+    #[arg(long, default_value_t = false)]
+    no_burst_edit: bool,
 
     #[command(subcommand)]
     cmd: Command,
@@ -205,6 +210,7 @@ async fn main() {
                 ctx_limit: cli.ctx,
                 default_dspark: !cli.no_dspark,
                 default_ced: !cli.no_ced,
+                default_burst_edit: !cli.no_burst_edit,
                 webui_dir,
                 telemetry: Arc::new(Mutex::new(server::LiveTelemetry::default())),
             });
@@ -220,6 +226,7 @@ async fn main() {
                 use_dspark: !cli.no_dspark,
                 use_tree: !cli.no_dspark,
                 use_ngram: true,
+                burst_edit: !cli.no_burst_edit,
                 use_prefix_cache: false,
                 ced_prefill: !cli.no_ced,
                 ..Default::default()
@@ -440,15 +447,82 @@ async fn main() {
                 c_st.tree_alt_hits, c_st.ngram_hits
             );
 
-            // 3. Reasoning + Code (thinking=true) — DSpark+Tree+Ngram!
+            // 3. Reasoning + Code (thinking=true) — DSpark+Tree+Burst!
             let think_ids = encode_chat_prompt(&tok, code_prompt, true).expect("encode think");
             let (_t_ids, t_st) = run_generation(&mut engine, &think_ids, &code_p, |_| true);
             eprintln!(
-                "[bench] Reasoning DSpark+Tree+Ngram ({} tok): {:.1}ms ({:.1} tok/s | {:.2} tok/step | draft={:.1}ms verify={:.1}ms | tree_alt={} ngram={})",
+                "[bench] Reasoning DSpark+Tree+Burst ({} tok): {:.1}ms ({:.1} tok/s | {:.2} tok/step | draft={:.1}ms verify={:.1}ms | tree_alt={} ngram={} burst={})",
                 t_st.generated_tokens, t_st.decode_ms, t_st.decode_tok_s(),
                 t_st.avg_tokens_per_step(), t_st.draft_gpu_ms, t_st.verify_gpu_ms,
-                t_st.tree_alt_hits, t_st.ngram_hits
+                t_st.tree_alt_hits, t_st.ngram_hits, t_st.burst_accepted
             );
+
+            // 4. Stochastic T=1.0, top_p=1.0 Coupled Gumbel-Max + T=0.6, top_p=0.95 NEON Leviathan DSpark!
+            let stoch_p = GenParams {
+                max_tokens: gen_tokens,
+                temperature: 1.0,
+                top_p: 1.0,
+                seed: 42,
+                use_dspark: true,
+                use_tree: false,
+                use_ngram: true,
+                burst_edit: !cli.no_burst_edit,
+                use_prefix_cache: false,
+                ced_prefill: false,
+                ..Default::default()
+            };
+            let (_st_ids, st_st) = run_generation(&mut engine, &code_ids, &stoch_p, |_| true);
+            eprintln!(
+                "[bench] Stochastic T=1.0 Gumbel-Max DSpark ({} tok): {:.1}ms ({:.1} tok/s | {:.2} tok/step | draft={:.1}ms verify={:.1}ms)",
+                st_st.generated_tokens, st_st.decode_ms, st_st.decode_tok_s(),
+                st_st.avg_tokens_per_step(), st_st.draft_gpu_ms, st_st.verify_gpu_ms
+            );
+
+            let levi_p = GenParams {
+                temperature: 0.6,
+                top_p: 0.95,
+                ..stoch_p.clone()
+            };
+            let (_lv_ids, lv_st) = run_generation(&mut engine, &code_ids, &levi_p, |_| true);
+            eprintln!(
+                "[bench] Stochastic T=0.6 top_p=0.95 Leviathan DSpark ({} tok): {:.1}ms ({:.1} tok/s | {:.2} tok/step | draft={:.1}ms verify={:.1}ms)",
+                lv_st.generated_tokens, lv_st.decode_ms, lv_st.decode_tok_s(),
+                lv_st.avg_tokens_per_step(), lv_st.draft_gpu_ms, lv_st.verify_gpu_ms
+            );
+
+            // 5. Multi-Hunk Rust File Edit (Wide M<=128 BurstEdit benchmark, T=0.0 and T=1.0!)
+            let sample_rs = std::fs::read_to_string("src/engram.rs").unwrap_or_default();
+            if !sample_rs.is_empty() {
+                let edit_prompt = format!(
+                    "Return the complete Rust file below verbatim, changing ONLY the constant `EXPECTED_COMP_VOCAB` comment to say `// Verified 1214 table`. Output only the full Rust code:\n\n```rust\n{}\n```",
+                    sample_rs
+                );
+                let edit_ids = encode_chat_prompt(&tok, &edit_prompt, false).expect("encode edit");
+                let edit_p0 = GenParams {
+                    max_tokens: 1024,
+                    temperature: 0.0,
+                    use_dspark: true,
+                    use_tree: true,
+                    use_ngram: true,
+                    burst_edit: !cli.no_burst_edit,
+                    use_prefix_cache: false,
+                    ced_prefill: !cli.no_ced,
+                    ..Default::default()
+                };
+                let (_e0_ids, e0_st) = run_generation(&mut engine, &edit_ids, &edit_p0, |_| true);
+                eprintln!(
+                    "[bench] File Edit BurstEdit T=0.0 ({} tok): {:.1}ms ({:.1} tok/s | {:.2} tok/step | burst_steps={} burst_acc={}/{})",
+                    e0_st.generated_tokens, e0_st.decode_ms, e0_st.decode_tok_s(),
+                    e0_st.avg_tokens_per_step(), e0_st.burst_steps, e0_st.burst_accepted, e0_st.burst_drafted
+                );
+                let edit_p1 = GenParams { temperature: 1.0, top_p: 1.0, ..edit_p0 };
+                let (_e1_ids, e1_st) = run_generation(&mut engine, &edit_ids, &edit_p1, |_| true);
+                eprintln!(
+                    "[bench] File Edit BurstEdit T=1.0 ({} tok): {:.1}ms ({:.1} tok/s | {:.2} tok/step | burst_steps={} burst_acc={}/{})",
+                    e1_st.generated_tokens, e1_st.decode_ms, e1_st.decode_tok_s(),
+                    e1_st.avg_tokens_per_step(), e1_st.burst_steps, e1_st.burst_accepted, e1_st.burst_drafted
+                );
+            }
         }
     }
 }

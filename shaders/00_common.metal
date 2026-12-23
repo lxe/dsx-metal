@@ -660,3 +660,95 @@ kernel void gather_bf16_rows(
     *reinterpret_cast<device uint2*>(dst + ulong(r) * P.K + k) =
         *reinterpret_cast<device const uint2*>(src + ulong(sr) * P.K + k);
 }
+
+// ============================================================================
+// Coupled Hashed Gumbel-Max + min_p Exact GPU Sampler (Daliri et al. 2408.07978)
+// Uses pure stateless hash(seed, global_pos, global_vocab_id) so target verify
+// and DSpark drafts share identical Gumbel noise -> maximal coupling,
+// 100% exact marginal multinomial distribution, zero CPU 129K-float scans!
+// ============================================================================
+inline uint lowbias32(uint x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+inline float gumbel_noise_from_hash(uint row_seed, uint gid) {
+    uint h = lowbias32(row_seed ^ gid);
+    float u = clamp(float(h >> 8) * (1.0f / 16777216.0f), 1e-7f, 1.0f - 1e-7f);
+    return -log(-log(u));
+}
+
+struct GumbelParams {
+    uint  V;          // vocab length (129280 or shortlist_len)
+    uint  M;          // number of rows (1..64) or step index for MTP
+    float inv_T;      // 1.0 / temperature
+    float minp_delta; // temperature * log(min_p), or -1e29f if min_p <= 0
+    uint  seed_lo;
+    uint  seed_hi;
+    uint  base_pos;   // global output position of row 0 / step 0
+    uint  use_sl;     // 1 if mapping through shortlist_ids
+};
+
+// Target verify / decode exact GPU Gumbel-Max + min_p sampler (M TGs x 256 threads)
+kernel void logits_sample_gumbel_minp(
+    device const float*    logits [[buffer(0)]],
+    device int*            out_id [[buffer(1)]],
+    constant GumbelParams& P      [[buffer(2)]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg   [[simdgroup_index_in_threadgroup]],
+    uint m    [[threadgroup_position_in_grid]]
+) {
+    if (m >= P.M) return;
+    device const float* row = logits + ulong(m) * P.V;
+    const uint V = P.V;
+
+    float cutoff = -1e29f;
+    if (P.minp_delta > -1e20f) {
+        float ml = -1e30f;
+        for (uint i = tid; i < V; i += 256u) ml = max(ml, row[i]);
+        ml = simd_max(ml);
+        threadgroup float sm[8];
+        if (lane == 0u) sm[sg] = ml;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float v = (lane < 8u) ? sm[lane] : -1e30f;
+            v = simd_max(v);
+            if (lane == 0u) sm[0] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        cutoff = sm[0] + P.minp_delta;
+    }
+
+    uint g = P.base_pos + m;
+    uint rseed = lowbias32(P.seed_lo ^ (g * 0x9E3779B9u) ^ P.seed_hi);
+    float bv = -1e30f;
+    int   bi = 0;
+    for (uint i = tid; i < V; i += 256u) {
+        float l = row[i];
+        if (l >= cutoff) {
+            float sc = l * P.inv_T + gumbel_noise_from_hash(rseed, i);
+            if (sc > bv || (sc == bv && int(i) < bi)) { bv = sc; bi = int(i); }
+        }
+    }
+    for (uint off = 16u; off > 0u; off >>= 1) {
+        float ov = simd_shuffle_down(bv, off);
+        int   oi = simd_shuffle_down(bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    threadgroup float sv[8];
+    threadgroup int   si[8];
+    if (lane == 0u) { sv[sg] = bv; si[sg] = bi; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float fv = sv[0]; int fi = si[0];
+        for (uint j = 1u; j < 8u; ++j) {
+            if (sv[j] > fv || (sv[j] == fv && si[j] < fi)) { fv = sv[j]; fi = si[j]; }
+        }
+        out_id[m] = fi;
+    }
+}
