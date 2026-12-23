@@ -126,6 +126,27 @@ unsafe extern "C" {
         out_mtp_seeded: *mut bool,
     ) -> u32;
     fn dsx_get_last_profile(eng: *const RawDsxEngine, out: *mut DsxProfile);
+    fn dsx_has_vision(eng: *const RawDsxEngine) -> bool;
+    fn dsx_encode_image(
+        eng: *mut RawDsxEngine,
+        patches_bf16_pad608: *const u16,
+        n_vit_h: u32,
+        n_vit_w: u32,
+        n_llm_h: u32,
+        n_llm_w: u32,
+        types: *const i8,
+        n_span_toks: u32,
+        out_embeds_bf16: *mut u16,
+        out_ms: *mut f64,
+    ) -> c_int;
+    fn dsx_set_chunk_vision(
+        eng: *mut RawDsxEngine,
+        override_idx: *const i32,
+        img_mask: *const u8,
+        chunk_embeds_bf16: *const u16,
+        n_img_rows: u32,
+        m: u32,
+    );
 }
 
 pub struct DsxEngine {
@@ -208,6 +229,60 @@ impl DsxEngine {
 
     pub fn has_mtp(&self) -> bool {
         unsafe { dsx_has_mtp(self.raw) }
+    }
+
+    pub fn has_vision(&self) -> bool {
+        unsafe { dsx_has_vision(self.raw) }
+    }
+
+    pub fn encode_image(
+        &mut self,
+        patches_bf16_pad608: &[u16],
+        n_vit_h: usize,
+        n_vit_w: usize,
+        n_llm_h: usize,
+        n_llm_w: usize,
+        types: &[i8],
+    ) -> Result<(Vec<u16>, f64), String> {
+        let mut out = vec![0u16; types.len() * 5120];
+        let mut ms = 0.0f64;
+        let rc = unsafe {
+            dsx_encode_image(
+                self.raw,
+                patches_bf16_pad608.as_ptr(),
+                n_vit_h as u32,
+                n_vit_w as u32,
+                n_llm_h as u32,
+                n_llm_w as u32,
+                types.as_ptr(),
+                types.len() as u32,
+                out.as_mut_ptr(),
+                &mut ms,
+            )
+        };
+        if rc != 0 {
+            return Err(format!("dsx_encode_image failed (rc={rc})"));
+        }
+        Ok((out, ms))
+    }
+
+    pub fn set_chunk_vision(
+        &mut self,
+        override_idx: &[i32],
+        img_mask: &[u8],
+        chunk_embeds_bf16: &[u16],
+        n_img_rows: usize,
+    ) {
+        unsafe {
+            dsx_set_chunk_vision(
+                self.raw,
+                override_idx.as_ptr(),
+                img_mask.as_ptr(),
+                chunk_embeds_bf16.as_ptr(),
+                n_img_rows as u32,
+                override_idx.len() as u32,
+            );
+        }
     }
 
     pub fn reset_kv(&mut self) {

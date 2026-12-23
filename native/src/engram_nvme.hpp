@@ -115,7 +115,8 @@ public:
     void reset() { seq_cache.clear(); }
 
     inline int32_t compress_tok(int32_t t) const {
-        if (t >= 0 && uint32_t(t) < vocab_size) return token_map[uint32_t(t)];
+        if (t < 0 || t == 129264) return -1; // image span positions are DEAD in Engram n-grams
+        if (uint32_t(t) < vocab_size) return token_map[uint32_t(t)];
         return pad_id;
     }
 
@@ -126,15 +127,21 @@ public:
     }
 
     inline int32_t seq_at(int64_t pos) const {
-        if (pos < 0 || size_t(pos) >= seq_cache.size()) return pad_id;
+        if (pos < 0 || size_t(pos) >= seq_cache.size()) return -1;
         return seq_cache[size_t(pos)];
     }
 
     inline void compute_24_rows(uint32_t slot, int32_t t0, int32_t t1, int32_t t2, int32_t t3, uint32_t out_rows[24]) const {
+        int32_t toks[4] = {t0, t1, t2, t3};
+        bool blocked = false;
+        for (int s = 0; s < 4; ++s) {
+            if (toks[s] < 0) blocked = true;
+            if (blocked) toks[s] = pad_id;
+        }
         const int64_t* M = mults[slot];
-        uint64_t h2 = (uint64_t(int64_t(t0)) * uint64_t(M[0])) ^ (uint64_t(int64_t(t1)) * uint64_t(M[1]));
-        uint64_t h3 = h2 ^ (uint64_t(int64_t(t2)) * uint64_t(M[2]));
-        uint64_t h4 = h3 ^ (uint64_t(int64_t(t3)) * uint64_t(M[3]));
+        uint64_t h2 = (uint64_t(int64_t(toks[0])) * uint64_t(M[0])) ^ (uint64_t(int64_t(toks[1])) * uint64_t(M[1]));
+        uint64_t h3 = h2 ^ (uint64_t(int64_t(toks[2])) * uint64_t(M[2]));
+        uint64_t h4 = h3 ^ (uint64_t(int64_t(toks[3])) * uint64_t(M[3]));
         const int64_t mix[3] = { int64_t(h2), int64_t(h3), int64_t(h4) };
 
         for (uint32_t o = 0; o < 3; ++o) {

@@ -6,8 +6,10 @@ mod engram;
 mod ffi;
 mod generate;
 mod server;
+mod vision;
 mod webui;
 
+use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -202,17 +204,20 @@ async fn main() {
         Command::Serve { host, port, model_name, webui_dir } => {
             let encoding = build_encoding(&tok);
             let webui_dir = webui_dir.filter(|p| p.is_dir());
+            let has_vision = engine.has_vision();
             let state = Arc::new(ServerState {
                 engine: Mutex::new(engine),
                 tokenizer: Arc::new(tok),
                 encoding,
                 model_name,
                 ctx_limit: cli.ctx,
+                has_vision,
                 default_dspark: !cli.no_dspark,
                 default_ced: !cli.no_ced,
                 default_burst_edit: !cli.no_burst_edit,
                 webui_dir,
                 telemetry: Arc::new(Mutex::new(server::LiveTelemetry::default())),
+                vision_cache: Mutex::new(VecDeque::with_capacity(16)),
             });
             server::serve(state, &host, port).await.expect("serve failed");
         }

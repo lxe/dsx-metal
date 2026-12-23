@@ -152,7 +152,7 @@ pub async fn props(State(state): State<Arc<ServerState>>) -> Response {
         "model_path": state.model_name,
         "model_alias": state.model_name,
         "role": "model",
-        "modalities": { "vision": false, "audio": false, "video": false },
+        "modalities": { "vision": state.has_vision, "audio": false, "video": false },
         "chat_template": "",
         "bos_token": "<｜begin▁of▁sentence｜>",
         "eos_token": "<｜end▁of▁sentence｜>",

@@ -33,6 +33,9 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 use crate::burst::{json_escape_shadow, prefix_lines_shadow};
 use crate::ffi::DsxEngine;
 use crate::generate::{EOS_TOKEN_ID, GenParams, run_generation_with_ready};
+use crate::vision::{
+    EncodedImageSpan, IMAGE_TOKEN_ID, decode_image_source, expand_prompt_images,
+};
 
 #[derive(Debug, Clone, Default)]
 pub struct LiveTelemetry {
@@ -55,11 +58,13 @@ pub struct ServerState {
     pub encoding: DeepseekV41Encoding,
     pub model_name: String,
     pub ctx_limit: u32,
+    pub has_vision: bool,
     pub default_dspark: bool,
     pub default_ced: bool,
     pub default_burst_edit: bool,
     pub webui_dir: Option<PathBuf>,
     pub telemetry: Arc<Mutex<LiveTelemetry>>,
+    pub vision_cache: Mutex<VecDeque<(u64, Vec<u16>)>>,
 }
 
 fn conversion_options(model_name: &str) -> ConversionOptions {
@@ -98,6 +103,7 @@ pub async fn serve(state: Arc<ServerState>, host: &str, port: u16) -> Result<(),
         .route("/v1/responses", post(handle_responses))
         .route("/v1/messages", post(handle_messages))
         .fallback(get(crate::webui::asset))
+        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(state);
 
     let addr = format!("{host}:{port}");
@@ -116,6 +122,7 @@ async fn handle_health(State(state): State<Arc<ServerState>>) -> impl IntoRespon
         "status": "ok",
         "engine": "dsx-metal",
         "model": state.model_name,
+        "vision": state.has_vision,
         "backend": "Apple M5 Ultra Metal 4.1 NAX"
     }))
 }
@@ -250,6 +257,15 @@ where
                         buf.push_str(s);
                         buf.push('\n');
                     }
+                } else if let Some(arr) = m.get("content").and_then(|c| c.as_array()) {
+                    for part in arr {
+                        if let Some(s) = part.get("text").and_then(|t| t.as_str()) {
+                            if s.len() >= 256 && buf.len() < 48_000 {
+                                buf.push_str(s);
+                                buf.push('\n');
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -288,11 +304,44 @@ where
         Err(e) => return error_response(e),
     };
 
-    let prompt_u32 = match state.encoding.encode(&req.conversation) {
-        Ok(ids) => ids,
-        Err(e) => return error_response(ConversionError::internal(format!("Prompt encode failed: {e}"))),
+    let rendered = state.encoding.render_conversation(&req.conversation);
+    if !rendered.image_sources.is_empty() && !state.has_vision {
+        return error_response(ConversionError::bad_request(
+            "Model checkpoint does not include vision tower weights".to_string(),
+        ));
+    }
+
+    let (raw_prompt_ids, raw_images) = if rendered.image_sources.is_empty() {
+        let prompt_u32 = match state.encoding.encode(&req.conversation) {
+            Ok(ids) => ids,
+            Err(e) => return error_response(ConversionError::internal(format!("Prompt encode failed: {e}"))),
+        };
+        (prompt_u32.iter().map(|&x| x as i32).collect::<Vec<_>>(), Vec::new())
+    } else {
+        // Template writes `<｜image｜>`, while the V4.1-1214 tokenizer spells ID 129264 as `<｜deepseek_image｜>`.
+        let prompt = match state.tokenizer.id_to_token(IMAGE_TOKEN_ID as u32) {
+            Some(tok_str) => rendered.prompt.replace("<｜image｜>", &tok_str),
+            None => rendered.prompt.clone(),
+        };
+        let enc = match state.tokenizer.encode(prompt.as_str(), false) {
+            Ok(e) => e,
+            Err(e) => return error_response(ConversionError::internal(format!("Tokenizer encode failed: {e}"))),
+        };
+        let imgs = match rendered
+            .image_sources
+            .iter()
+            .map(decode_image_source)
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(v) => v,
+            Err(e) => return error_response(ConversionError::bad_request(format!("Image decode failed: {e}"))),
+        };
+        (enc.get_ids().iter().map(|&x| x as i32).collect::<Vec<_>>(), imgs)
     };
-    let prompt_ids: Vec<i32> = prompt_u32.iter().map(|&x| x as i32).collect();
+    let (prompt_ids, cache_keys, img_inputs) = match expand_prompt_images(&raw_prompt_ids, &raw_images) {
+        Ok(res) => res,
+        Err(e) => return error_response(ConversionError::bad_request(format!("Image preprocess failed: {e}"))),
+    };
     let max_tokens = match req.resolve_max_tokens(prompt_ids.len() as u32, state.ctx_limit) {
         Ok(m) => m,
         Err(e) => return error_response(e),
@@ -360,6 +409,7 @@ where
         prediction,
         prediction_esc,
         shadow_views,
+        cache_keys,
         ..Default::default()
     };
 
@@ -371,6 +421,54 @@ where
     // Spawn blocking GPU inference task streaming token pieces over channel
     tokio::task::spawn_blocking(move || {
         let mut eng = state_bg.engine.lock().unwrap();
+        let mut gen_params = gen_params;
+        if !img_inputs.is_empty() {
+            let mut spans: Vec<EncodedImageSpan> = Vec::with_capacity(img_inputs.len());
+            for im in &img_inputs {
+                let cached = {
+                    let vc = state_bg.vision_cache.lock().unwrap();
+                    vc.iter().find(|(h, _)| *h == im.hash).map(|(_, e)| e.clone())
+                };
+                let embeds_bf16 = if let Some(emb) = cached {
+                    emb
+                } else {
+                    match eng.encode_image(
+                        &im.patches_bf16,
+                        im.n_vit_h,
+                        im.n_vit_w,
+                        im.n_llm_h,
+                        im.n_llm_w,
+                        &im.types,
+                    ) {
+                        Ok((emb, ms)) => {
+                            eprintln!(
+                                "[req {}] vision encoded {}x{} -> {} tok in {:.1}ms",
+                                req_id_bg, im.n_vit_w * 14, im.n_vit_h * 14, im.len(), ms
+                            );
+                            let mut vc = state_bg.vision_cache.lock().unwrap();
+                            if vc.len() >= 16 {
+                                vc.pop_front();
+                            }
+                            vc.push_back((im.hash, emb.clone()));
+                            emb
+                        }
+                        Err(e) => {
+                            eprintln!("[req {}] vision encode failed: {e}", req_id_bg);
+                            let _ = tx.send(InferenceChunk::Finish {
+                                finish_reason: InferenceFinishReason::Stop,
+                            });
+                            return;
+                        }
+                    }
+                };
+                spans.push(EncodedImageSpan {
+                    start: im.start,
+                    len: im.len(),
+                    embeds_bf16,
+                });
+            }
+            gen_params.images = spans;
+        }
         let t_prefill_start = Instant::now();
         {
             let mut tel = state_bg.telemetry.lock().unwrap();

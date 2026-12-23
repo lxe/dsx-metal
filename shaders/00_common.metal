@@ -562,11 +562,12 @@ kernel void engram_gate_add(
     device const bfloat* q_weight [[buffer(2)]], // [4, 5120]
     device const bfloat* k_weight [[buffer(3)]], // [4, 5120]
     constant EngramParams& P      [[buffer(4)]],
+    device const uchar*  img_mask [[buffer(5)]],
     uint tid [[thread_index_in_threadgroup]],
     uint2 tg [[threadgroup_position_in_grid]]
 ) {
     uint c = tg.x, m = tg.y;
-    if (c >= P.hc || m >= P.M) return;
+    if (c >= P.hc || m >= P.M || img_mask[m] != 0u) return;
     const uint D = P.D;
     device bfloat* hp = H + (ulong(m) * P.hc + c) * D;
     device const bfloat* kp = kv + (ulong(m) * (P.hc + 1u) + c) * D;

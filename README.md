@@ -12,8 +12,9 @@ Bare-metal Rust + Metal 4.1 NAX + ObjC++/C++/NEON inference engine for **DeepSee
   - **Coupled Hashed Gumbel-Max (`T > 0, top_p = 1.0`):** Zero-overhead on-GPU stochastic speculation matching DeepSeek's default `T=1.0, top_p=1.0` sampling with zero quality loss.
   - **NEON Leviathan Verification (`T > 0, top_p < 1.0`):** Exact rejection sampling for arbitrary `temperature` and `top_p`.
   - **Wide `M <= 128` BurstEdit:** Suffix-array + warm-cursor + shadow-view speculative file editing (including OpenAI `prediction` buffers) backed by a 256-slot non-clobbering SWA KV ring buffer (`400+ tok/s` at both `T=0.0` and `T=1.0`).
+- **Native Metal 4.1 Multimodal Vision (`--turbo` & lossless):** Automatically loads the checkpoint's 32-layer BF16 ViT + 3×3 Aligner (`0.25 s` load, `+0.92 GiB` RAM) with Pillow-exact bicubic preprocessing, 2D RoPE + single-pass FlashAttention, `bias_vl` MoE routing, Engram image-gate masking, and image-keyed prefix KV + vision embedding caching.
 - **Multi-Turn CED Prefill & Prefix Caching:** Encoder-only + tail-128 decoder prefill works on both cold prompts and multi-turn cached follow-ups (`>256` new tokens), paired with zero-syscall radix-sorted `mmap` Engram lookups and automatic prefix KV snapshots.
-- **OpenAI + Anthropic API & Embedded WebUI:** Serves `/v1/chat/completions` (SSE + parallel tool calls + `timings`), `/v1/responses`, `/v1/messages`, `/v1/models`, `/health`, `/props`, `/slots`, and the embedded llama.cpp WebUI at `/` (override with `--webui-dir <DIR>`).
+- **OpenAI + Anthropic API & Embedded WebUI:** Serves `/v1/chat/completions` (SSE + images + parallel tool calls + `timings`), `/v1/responses`, `/v1/messages`, `/v1/models`, `/health`, `/props`, `/slots`, and the embedded llama.cpp WebUI at `/` (override with `--webui-dir <DIR>`).
 
 ## Measured M5 Ultra Results (`DeepSeek-V4.1-Flash-1214`, 40 Layers, `--turbo`)
 

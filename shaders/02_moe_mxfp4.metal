@@ -88,7 +88,7 @@ kernel void moe_gate_scores_multi(
     }
 }
 
-// Top-k selection (M=1 and prefill M>=13; 1 TG of 32T per token)
+// Top-k selection (M=1 and prefill M>=13; 1 TG of 32T per token; supports vision bias_vl!)
 kernel void moe_gate_select_topk(
     device const float* scores   [[buffer(0)]],
     device const float* bias     [[buffer(1)]],
@@ -96,13 +96,16 @@ kernel void moe_gate_select_topk(
     device uint*        pair_exp [[buffer(3)]],
     device float*       pair_w   [[buffer(4)]],
     constant MoeGateParams& P    [[buffer(5)]],
+    device const float* bias_vl  [[buffer(6)]],
+    device const uchar* img_mask [[buffer(7)]],
     uint lane [[thread_index_in_simdgroup]],
     uint m    [[threadgroup_position_in_grid]]
 ) {
     if (m >= P.M) return;
     threadgroup float b_arr[384];
     device const float* sc = scores + ulong(m) * P.E;
-    for (uint e = lane; e < P.E; e += 32u) b_arr[e] = sc[e] + bias[e];
+    device const float* cur_bias = (img_mask[m] != 0u) ? bias_vl : bias;
+    for (uint e = lane; e < P.E; e += 32u) b_arr[e] = sc[e] + cur_bias[e];
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
     uint top_e[6];

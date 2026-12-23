@@ -53,6 +53,27 @@ struct GumbelParams {
     float    inv_T, minp_delta;
     uint32_t seed_lo, seed_hi, base_pos, use_sl;
 };
+struct VitParams {
+    uint32_t n, D, H, nw, nh, lw, acc, has_bias;
+    float    eps, theta, scale;
+};
+
+struct VisionBlock {
+    id<MTLBuffer> norm1 = nil, norm2 = nil;
+    id<MTLBuffer> wqkv = nil, bqkv = nil;
+    id<MTLBuffer> wo = nil, bo = nil;
+    id<MTLBuffer> w1 = nil, w2 = nil;
+};
+
+static inline uint16_t f32_to_bf16_rne(float v) {
+    uint32_t u = 0u;
+    std::memcpy(&u, &v, 4);
+    if ((u & 0x7F800000u) == 0x7F800000u) {
+        return uint16_t((u >> 16) | ((u & 0x007FFFFFu) ? 0x0040u : 0u));
+    }
+    uint32_t rb = 0x7FFFu + ((u >> 16) & 1u);
+    return uint16_t((u + rb) >> 16);
+}
 
 struct FP8Weight {
     uint32_t N = 0, K = 0;
@@ -86,7 +107,7 @@ struct LayerWeights {
     FP8Weight eng_wkv;
     id<MTLBuffer> eng_q_weight = nil, eng_k_weight = nil;
 
-    id<MTLBuffer> gate_w = nil, gate_bias = nil;
+    id<MTLBuffer> gate_w = nil, gate_bias = nil, gate_bias_vl = nil;
     FP8Weight shared_w1, shared_w2, shared_w3;
     id<MTLBuffer> exp_w1 = nil, exp_s1 = nil;
     id<MTLBuffer> exp_w3 = nil, exp_s3 = nil;
@@ -263,6 +284,9 @@ static void load_layer_common(MetalCtx& mtl, const SafetensorsRepo& repo,
 
     L.gate_w    = load_buf(mtl, repo, p + "ffn.gate.weight");
     L.gate_bias = load_buf(mtl, repo, p + "ffn.gate.bias");
+    L.gate_bias_vl = repo.tensors.count(p + "ffn.gate.bias_vl")
+        ? load_buf(mtl, repo, p + "ffn.gate.bias_vl")
+        : L.gate_bias;
     L.shared_w1 = load_fp8(mtl, repo, p + "ffn.shared_experts.w1", quant_dense);
     L.shared_w2 = load_fp8(mtl, repo, p + "ffn.shared_experts.w2", quant_dense);
     L.shared_w3 = load_fp8(mtl, repo, p + "ffn.shared_experts.w3", quant_dense);
@@ -463,6 +487,16 @@ public:
     uint64_t eng_event_val[2] = {0, 0}, eng_next_val[2] = {0, 0};
     dispatch_group_t eng_prefetch_grp = nullptr;
     uint32_t eng_prefetch_start = UINT32_MAX, eng_prefetch_M = 0;
+
+    // Native Metal 4.1 Vision Tower (32-layer ViT + 3x3 Aligner)
+    bool has_vision = false;
+    bool chunk_has_img = false;
+    uint32_t chunk_img_M = 0;
+    id<MTLBuffer> vis_patch_w = nil, vis_patch_b = nil, vis_norm = nil;
+    id<MTLBuffer> vis_al_w1 = nil, vis_al_b1 = nil, vis_al_w2 = nil, vis_al_b2 = nil;
+    std::vector<VisionBlock> vis_blocks;
+    std::vector<uint16_t> vis_img_start, vis_img_end, vis_img_newline;
+    id<MTLBuffer> b_img_ov_idx = nil, b_img_mask = nil, b_img_emb = nil;
 
     std::vector<int32_t> live_tokens;
     std::vector<KVSnapshot> kv_snapshots;
@@ -739,6 +773,57 @@ public:
         b_conf        = mtl.alloc_shared(128);
         b_dummy       = mtl.alloc_private_rw(256);
 
+        b_img_ov_idx  = mtl.alloc_shared(size_t(MC) * 4ULL);
+        b_img_mask    = mtl.alloc_shared(size_t(MC));
+        b_img_emb     = mtl.alloc_shared(size_t(MC) * 5120ULL * 2ULL);
+        std::memset([b_img_mask contents], 0, size_t(MC));
+
+        if (repo.tensors.count("vision.patch_embed.proj.weight") && repo.tensors.count("aligner.w1.weight")) {
+            auto tv0 = std::chrono::steady_clock::now();
+            @autoreleasepool {
+                auto it = repo.tensors.find("vision.patch_embed.proj.weight");
+                std::vector<uint16_t> raw_pw(1024ULL * 588ULL);
+                if (!repo.read_tensor(it->first, raw_pw.data(), raw_pw.size() * 2ULL)) {
+                    std::fprintf(stderr, "[engine] Failed reading vision.patch_embed.proj.weight\n");
+                    std::abort();
+                }
+                id<MTLBuffer> stg = mtl.alloc_staging(1024ULL * 608ULL * 2ULL);
+                uint16_t* dst = (uint16_t*)[stg contents];
+                std::memset(dst, 0, 1024ULL * 608ULL * 2ULL);
+                for (size_t r = 0; r < 1024ULL; ++r) {
+                    std::memcpy(dst + r * 608ULL, raw_pw.data() + r * 588ULL, 588ULL * 2ULL);
+                }
+                vis_patch_w = mtl.upload_private_ro(stg, 1024ULL * 608ULL * 2ULL);
+            }
+            vis_patch_b = load_buf(mtl, repo, "vision.patch_embed.proj.bias");
+            vis_norm    = load_buf(mtl, repo, "vision.norm.weight");
+            vis_al_w1   = load_buf(mtl, repo, "aligner.w1.weight");
+            vis_al_b1   = load_buf(mtl, repo, "aligner.w1.bias");
+            vis_al_w2   = load_buf(mtl, repo, "aligner.w2.weight");
+            vis_al_b2   = load_buf(mtl, repo, "aligner.w2.bias");
+            vis_blocks.resize(32);
+            for (int b = 0; b < 32; ++b) {
+                std::string vp = "vision.blocks." + std::to_string(b) + ".";
+                vis_blocks[b].norm1 = load_buf(mtl, repo, vp + "norm1.weight");
+                vis_blocks[b].norm2 = load_buf(mtl, repo, vp + "norm2.weight");
+                vis_blocks[b].wqkv  = load_buf(mtl, repo, vp + "attn.wqkv.weight");
+                vis_blocks[b].bqkv  = load_buf(mtl, repo, vp + "attn.wqkv.bias");
+                vis_blocks[b].wo    = load_buf(mtl, repo, vp + "attn.wo.weight");
+                vis_blocks[b].bo    = load_buf(mtl, repo, vp + "attn.wo.bias");
+                vis_blocks[b].w1    = load_buf(mtl, repo, vp + "mlp.w1.weight");
+                vis_blocks[b].w2    = load_buf(mtl, repo, vp + "mlp.w2.weight");
+            }
+            vis_img_start.resize(5120);
+            vis_img_end.resize(5120);
+            vis_img_newline.resize(5120);
+            repo.read_tensor("image_start",   vis_img_start.data(),   5120ULL * 2ULL);
+            repo.read_tensor("image_end",     vis_img_end.data(),     5120ULL * 2ULL);
+            repo.read_tensor("image_newline", vis_img_newline.data(), 5120ULL * 2ULL);
+            has_vision = true;
+            double vs = std::chrono::duration<double>(std::chrono::steady_clock::now() - tv0).count();
+            std::fprintf(stderr, "[engine] Loaded 32-layer BF16 Vision Tower + 3x3 Aligner (%.2fs)\n", vs);
+        }
+
         eng_event[0]   = [mtl.device newSharedEvent];
         eng_event[1]   = [mtl.device newSharedEvent];
         eng_next_ev[0] = [mtl.device newSharedEvent];
@@ -941,7 +1026,7 @@ public:
     }
 
     void encode_moe_ffn(id<MTLComputeCommandEncoder> enc, const LayerWeights& L,
-                        id<MTLBuffer> cur_h, id<MTLBuffer> nxt_pre, uint32_t M) {
+                        id<MTLBuffer> cur_h, id<MTLBuffer> nxt_pre, uint32_t M, size_t img_mask_off = 0) {
         const float sw = (M <= 12u && L.topk_experts == 6u) ? swift_thresh : 0.0f;
         MoeGateParams MGP{M, L.n_routed_experts, 5120, L.topk_experts, 1.5f, sw};
         const uint32_t mq = L.moe_quant_mode;
@@ -971,6 +1056,7 @@ public:
             mtl.set_buf(enc, b_gate_scores, 0, 0); mtl.set_buf(enc, L.gate_bias, 0, 1);
             mtl.set_buf(enc, b_pair_tok, 0, 2); mtl.set_buf(enc, b_pair_exp, 0, 3);
             mtl.set_buf(enc, b_pair_w, 0, 4); mtl.set_bytes(enc, &MGP, sizeof(MGP), 5);
+            mtl.set_buf(enc, L.gate_bias_vl, 0, 6); mtl.set_buf(enc, b_img_mask, img_mask_off, 7);
             mtl.disp_tg(enc, MTLSizeMake(1, 1, 1), MTLSizeMake(32, 1, 1));
             if (L.shared_w2.is_qh4) encode_hadamard32(enc, b_sh_mid, b_h32_sh, M, 2304u);
             else                    encode_fp8_linear(enc, b_sh_mid, L.shared_w2, b_sh_out, M);
@@ -1002,7 +1088,7 @@ public:
             mtl.set_buf(enc, b_sub_out, 0, 5); mtl.set_bytes(enc, &MP2, sizeof(MP2), 6);
             uint32_t w2_gx = (mq == 1u) ? 5120u : ((5120u + 7u) / 8u);
             mtl.disp_tg(enc, MTLSizeMake(w2_gx, 1, 1), MTLSizeMake(128, 1, 1));
-        } else if (M <= 12u) {
+        } else if (M <= 12u && !chunk_has_img) {
             encode_hc_sinkhorn(enc, L.hc_ffn_scale, L.hc_ffn_base, nxt_pre, M);
             mtl.set_pso(enc, PSO_moe_gate_select_and_dedup);
             mtl.set_buf(enc, b_gate_scores, 0, 0); mtl.set_buf(enc, L.gate_bias, 0, 1);
@@ -1046,6 +1132,7 @@ public:
             mtl.set_buf(enc, b_gate_scores, 0, 0); mtl.set_buf(enc, L.gate_bias, 0, 1);
             mtl.set_buf(enc, b_pair_tok, 0, 2); mtl.set_buf(enc, b_pair_exp, 0, 3);
             mtl.set_buf(enc, b_pair_w, 0, 4); mtl.set_bytes(enc, &MGP, sizeof(MGP), 5);
+            mtl.set_buf(enc, L.gate_bias_vl, 0, 6); mtl.set_buf(enc, b_img_mask, img_mask_off, 7);
             mtl.disp_tg(enc, MTLSizeMake(M, 1, 1), MTLSizeMake(32, 1, 1));
             if (L.shared_w2.is_qh4) {
                 encode_hadamard32(enc, b_sh_mid, b_h32_sh, M, 2304u);
@@ -1235,6 +1322,13 @@ public:
                 mtl.set_bytes(enc, &NP, sizeof(NP), 4);
                 mtl.disp_th(enc, MTLSizeMake(5120, cur_M, 1), MTLSizeMake(256, 1, 1));
                 mtl.barrier(enc);
+                if (chunk_has_img) {
+                    mtl.set_pso(enc, PSO_embed_override_expand_hc);
+                    mtl.set_buf(enc, b_img_ov_idx, 0, 0); mtl.set_buf(enc, b_img_emb, 0, 1);
+                    mtl.set_buf(enc, cur_h, 0, 2);        mtl.set_bytes(enc, &NP, sizeof(NP), 3);
+                    mtl.disp_th(enc, MTLSizeMake(5120, cur_M, 1), MTLSizeMake(256, 1, 1));
+                    mtl.barrier(enc);
+                }
             }
 
             id<MTLBuffer> shared_comp_kv = b_dummy;
@@ -1406,6 +1500,7 @@ public:
                     mtl.set_buf(enc, cur_h, 0, 0); mtl.set_buf(enc, b_eng_kv, 0, 1);
                     mtl.set_buf(enc, L.eng_q_weight, 0, 2); mtl.set_buf(enc, L.eng_k_weight, 0, 3);
                     mtl.set_bytes(enc, &EP, sizeof(EP), 4);
+                    mtl.set_buf(enc, b_img_mask, size_t(cur_start_pos - start_pos), 5);
                     mtl.disp_tg(enc, MTLSizeMake(4, cur_M, 1), MTLSizeMake(256, 1, 1));
                     mtl.barrier(enc);
                     pre_already_ready = false;
@@ -1829,8 +1924,8 @@ public:
                 sync_stage(last_profile.hc_ms);
 
                 // MoE FFN
-                bool fused_moe_hc = (cur_M >= 2u && cur_M <= 12u);
-                encode_moe_ffn(enc, L, cur_h, nxt_pre, cur_M);
+                bool fused_moe_hc = (cur_M >= 2u && cur_M <= 12u && !chunk_has_img);
+                encode_moe_ffn(enc, L, cur_h, nxt_pre, cur_M, size_t(cur_start_pos - start_pos));
                 mtl.barrier(enc);
                 sync_stage(last_profile.moe_routed_ms);
 
@@ -2071,6 +2166,11 @@ public:
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
+            if (chunk_has_img) {
+                std::memset([b_img_mask contents], 0, chunk_img_M);
+                chunk_has_img = false;
+                chunk_img_M = 0;
+            }
             if (enable_profile) {
                 double g0 = [cb GPUStartTime], g1 = [cb GPUEndTime];
                 if (g1 > g0) last_profile.head_ms += (g1 - g0) * 1000.0;
@@ -2624,6 +2724,193 @@ public:
             return best_len;
         }
     }
+
+    void set_chunk_vision(const int32_t* override_idx, const uint8_t* img_mask,
+                          const uint16_t* chunk_embeds_bf16, uint32_t n_img_rows, uint32_t M) {
+        if (!override_idx || !img_mask || !chunk_embeds_bf16 || n_img_rows == 0 || M == 0 || M > max_chunk) {
+            if (chunk_has_img) {
+                std::memset([b_img_mask contents], 0, chunk_img_M);
+                chunk_has_img = false;
+                chunk_img_M = 0;
+            }
+            return;
+        }
+        std::memcpy([b_img_ov_idx contents], override_idx, size_t(M) * sizeof(int32_t));
+        std::memcpy([b_img_mask contents], img_mask, size_t(M));
+        std::memcpy([b_img_emb contents], chunk_embeds_bf16, size_t(n_img_rows) * 5120ULL * sizeof(uint16_t));
+        chunk_has_img = true;
+        chunk_img_M = M;
+    }
+
+    int encode_image(const uint16_t* patches_bf16_pad608, uint32_t n_vit_h, uint32_t n_vit_w,
+                     uint32_t n_llm_h, uint32_t n_llm_w, const int8_t* types, uint32_t n_span_toks,
+                     uint16_t* out_embeds_bf16, double* out_ms) {
+        if (!has_vision || !patches_bf16_pad608 || !types || !out_embeds_bf16) return -1;
+        const uint32_t n = n_vit_h * n_vit_w;
+        const uint32_t l = n_llm_h * n_llm_w;
+        if (n == 0 || l == 0 || n_span_toks == 0) return -1;
+        @autoreleasepool {
+            auto t0 = std::chrono::steady_clock::now();
+            constexpr uint32_t D = 1024u, H = 16u, INTER = 2816u, DIM = 5120u;
+
+            id<MTLBuffer> v_patches = mtl.alloc_staging(size_t(n) * 608ULL * 2ULL);
+            std::memcpy([v_patches contents], patches_bf16_pad608, size_t(n) * 608ULL * 2ULL);
+
+            id<MTLBuffer> v_x   = mtl.alloc_staging(size_t(n) * D * 4ULL);
+            id<MTLBuffer> v_tmp = mtl.alloc_staging(std::max<size_t>(size_t(n) * (2ULL * INTER), size_t(l) * DIM) * 4ULL);
+            id<MTLBuffer> v_xn  = mtl.alloc_staging(std::max<size_t>(size_t(n) * INTER, size_t(l) * DIM) * 2ULL);
+            id<MTLBuffer> v_q   = mtl.alloc_staging(size_t(n) * D * 2ULL);
+            id<MTLBuffer> v_k   = mtl.alloc_staging(size_t(n) * D * 2ULL);
+            id<MTLBuffer> v_v   = mtl.alloc_staging(size_t(n) * D * 2ULL);
+            id<MTLBuffer> v_cat = mtl.alloc_staging(size_t(n) * D * 2ULL);
+            id<MTLBuffer> v_uf  = mtl.alloc_staging(size_t(l) * (9ULL * D) * 2ULL);
+            id<MTLBuffer> v_y2  = mtl.alloc_staging(size_t(l) * DIM * 4ULL);
+
+            id<MTLCommandBuffer> cb = [mtl.queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+
+            // 1. Patch embedding: [n, 608] x [1024, 608]^T + bias -> v_x [n, 1024] f32
+            encode_bf16_linear(enc, v_patches, vis_patch_w, v_tmp, n, D, 608u, true);
+            mtl.barrier(enc);
+            {
+                VitParams VP{n, D, H, n_vit_w, n_vit_h, n_llm_w, 0u, 1u, 1e-6f, 10000.0f, 0.125f};
+                mtl.set_pso(enc, PSO_vit_bias_add);
+                mtl.set_buf(enc, v_x, 0, 0); mtl.set_buf(enc, v_tmp, 0, 1);
+                mtl.set_buf(enc, vis_patch_b, 0, 2); mtl.set_bytes(enc, &VP, sizeof(VP), 3);
+                mtl.disp_th(enc, MTLSizeMake(n * D, 1, 1), MTLSizeMake(256, 1, 1));
+                mtl.barrier(enc);
+            }
+
+            // 2. 32 ViT blocks
+            for (int bi = 0; bi < 32; ++bi) {
+                const auto& blk = vis_blocks[bi];
+                VitParams VP{n, D, H, n_vit_w, n_vit_h, n_llm_w, 1u, 1u, 1e-6f, 10000.0f, 0.125f};
+
+                // norm1 -> wqkv -> 2D RoPE split -> FlashAttention -> wo + bias + residual
+                mtl.set_pso(enc, PSO_vit_rmsnorm);
+                mtl.set_buf(enc, v_x, 0, 0); mtl.set_buf(enc, blk.norm1, 0, 1);
+                mtl.set_buf(enc, v_xn, 0, 2); mtl.set_bytes(enc, &VP, sizeof(VP), 3);
+                mtl.disp_tg(enc, MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
+                mtl.barrier(enc);
+
+                encode_bf16_linear(enc, v_xn, blk.wqkv, v_tmp, n, 3u * D, D, true);
+                mtl.barrier(enc);
+
+                mtl.set_pso(enc, PSO_vit_rope_split);
+                mtl.set_buf(enc, v_tmp, 0, 0); mtl.set_buf(enc, blk.bqkv, 0, 1);
+                mtl.set_buf(enc, v_q, 0, 2); mtl.set_buf(enc, v_k, 0, 3); mtl.set_buf(enc, v_v, 0, 4);
+                mtl.set_bytes(enc, &VP, sizeof(VP), 5);
+                mtl.disp_tg(enc, MTLSizeMake(n, H, 1), MTLSizeMake(32, 1, 1));
+                mtl.barrier(enc);
+
+                mtl.set_pso(enc, PSO_vit_flash_attn_hd64);
+                mtl.set_buf(enc, v_q, 0, 0); mtl.set_buf(enc, v_k, 0, 1);
+                mtl.set_buf(enc, v_v, 0, 2); mtl.set_buf(enc, v_cat, 0, 3);
+                mtl.set_bytes(enc, &VP, sizeof(VP), 4);
+                mtl.disp_tg(enc, MTLSizeMake((n + 3u) / 4u, H, 1), MTLSizeMake(128, 1, 1));
+                mtl.barrier(enc);
+
+                encode_bf16_linear(enc, v_cat, blk.wo, v_tmp, n, D, D, true);
+                mtl.barrier(enc);
+
+                mtl.set_pso(enc, PSO_vit_bias_add);
+                mtl.set_buf(enc, v_x, 0, 0); mtl.set_buf(enc, v_tmp, 0, 1);
+                mtl.set_buf(enc, blk.bo, 0, 2); mtl.set_bytes(enc, &VP, sizeof(VP), 3);
+                mtl.disp_th(enc, MTLSizeMake(n * D, 1, 1), MTLSizeMake(256, 1, 1));
+                mtl.barrier(enc);
+
+                // norm2 -> mlp.w1 -> SwiGLU -> mlp.w2 + residual
+                mtl.set_pso(enc, PSO_vit_rmsnorm);
+                mtl.set_buf(enc, v_x, 0, 0); mtl.set_buf(enc, blk.norm2, 0, 1);
+                mtl.set_buf(enc, v_xn, 0, 2); mtl.set_bytes(enc, &VP, sizeof(VP), 3);
+                mtl.disp_tg(enc, MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
+                mtl.barrier(enc);
+
+                encode_bf16_linear(enc, v_xn, blk.w1, v_tmp, n, 2u * INTER, D, true);
+                mtl.barrier(enc);
+
+                VitParams VP_sg{n, INTER, H, n_vit_w, n_vit_h, n_llm_w, 0u, 0u, 1e-6f, 10000.0f, 0.125f};
+                mtl.set_pso(enc, PSO_vit_swiglu);
+                mtl.set_buf(enc, v_tmp, 0, 0); mtl.set_buf(enc, v_xn, 0, 1);
+                mtl.set_bytes(enc, &VP_sg, sizeof(VP_sg), 2);
+                mtl.disp_th(enc, MTLSizeMake(n * INTER, 1, 1), MTLSizeMake(256, 1, 1));
+                mtl.barrier(enc);
+
+                encode_bf16_linear(enc, v_xn, blk.w2, v_tmp, n, D, INTER, true);
+                mtl.barrier(enc);
+
+                VitParams VP_nb{n, D, H, n_vit_w, n_vit_h, n_llm_w, 1u, 0u, 1e-6f, 10000.0f, 0.125f};
+                mtl.set_pso(enc, PSO_vit_bias_add);
+                mtl.set_buf(enc, v_x, 0, 0); mtl.set_buf(enc, v_tmp, 0, 1);
+                mtl.set_buf(enc, b_dummy, 0, 2); mtl.set_bytes(enc, &VP_nb, sizeof(VP_nb), 3);
+                mtl.disp_th(enc, MTLSizeMake(n * D, 1, 1), MTLSizeMake(256, 1, 1));
+                mtl.barrier(enc);
+            }
+
+            // 3. Final ViT RMSNorm -> 3x3 Unfold -> Aligner w1 + GELU -> Aligner w2 + bias
+            {
+                VitParams VP{n, D, H, n_vit_w, n_vit_h, n_llm_w, 0u, 0u, 1e-6f, 10000.0f, 0.125f};
+                mtl.set_pso(enc, PSO_vit_rmsnorm);
+                mtl.set_buf(enc, v_x, 0, 0); mtl.set_buf(enc, vis_norm, 0, 1);
+                mtl.set_buf(enc, v_xn, 0, 2); mtl.set_bytes(enc, &VP, sizeof(VP), 3);
+                mtl.disp_tg(enc, MTLSizeMake(n, 1, 1), MTLSizeMake(256, 1, 1));
+                mtl.barrier(enc);
+
+                mtl.set_pso(enc, PSO_vit_unfold3);
+                mtl.set_buf(enc, v_xn, 0, 0); mtl.set_buf(enc, v_uf, 0, 1);
+                mtl.set_bytes(enc, &VP, sizeof(VP), 2);
+                mtl.disp_tg(enc, MTLSizeMake(l, 1, 1), MTLSizeMake(256, 1, 1));
+                mtl.barrier(enc);
+            }
+
+            encode_bf16_linear(enc, v_uf, vis_al_w1, v_tmp, l, DIM, 9u * D, true);
+            mtl.barrier(enc);
+            {
+                VitParams VP{l, DIM, H, n_vit_w, n_vit_h, n_llm_w, 0u, 1u, 1e-6f, 10000.0f, 0.125f};
+                mtl.set_pso(enc, PSO_vit_gelu_bias);
+                mtl.set_buf(enc, v_tmp, 0, 0); mtl.set_buf(enc, vis_al_b1, 0, 1);
+                mtl.set_buf(enc, v_xn, 0, 2); mtl.set_bytes(enc, &VP, sizeof(VP), 3);
+                mtl.disp_th(enc, MTLSizeMake(l * DIM, 1, 1), MTLSizeMake(256, 1, 1));
+                mtl.barrier(enc);
+            }
+
+            encode_bf16_linear(enc, v_xn, vis_al_w2, v_tmp, l, DIM, DIM, true);
+            mtl.barrier(enc);
+            {
+                VitParams VP{l, DIM, H, n_vit_w, n_vit_h, n_llm_w, 0u, 1u, 1e-6f, 10000.0f, 0.125f};
+                mtl.set_pso(enc, PSO_vit_bias_add);
+                mtl.set_buf(enc, v_y2, 0, 0); mtl.set_buf(enc, v_tmp, 0, 1);
+                mtl.set_buf(enc, vis_al_b2, 0, 2); mtl.set_bytes(enc, &VP, sizeof(VP), 3);
+                mtl.disp_th(enc, MTLSizeMake(l * DIM, 1, 1), MTLSizeMake(256, 1, 1));
+            }
+
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+
+            // 4. Assemble span embeddings (delimiters + BF16-rounded aligner rows)
+            const float* rows = (const float*)[v_y2 contents];
+            uint32_t next_row = 0;
+            for (uint32_t i = 0; i < n_span_toks; ++i) {
+                uint16_t* dst = out_embeds_bf16 + size_t(i) * DIM;
+                switch (types[i]) {
+                    case 0: std::memcpy(dst, vis_img_start.data(),   DIM * 2ULL); break;
+                    case 3: std::memcpy(dst, vis_img_end.data(),     DIM * 2ULL); break;
+                    case 2: std::memcpy(dst, vis_img_newline.data(), DIM * 2ULL); break;
+                    case 1: {
+                        if (next_row >= l) return -2;
+                        const float* src = rows + size_t(next_row++) * DIM;
+                        for (uint32_t d = 0; d < DIM; ++d) dst[d] = f32_to_bf16_rne(src[d]);
+                        break;
+                    }
+                    default: return -3;
+                }
+            }
+            if (next_row != l) return -4;
+            if (out_ms) *out_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            return 0;
+        }
+    }
 };
 
 } // namespace dsx
@@ -2714,6 +3001,24 @@ uint32_t dsx_restore_best_prefix(DsxEngine* eng, const int32_t* prompt_ids, uint
 
 void dsx_get_last_profile(const DsxEngine* eng, DsxProfile* out) {
     if (eng && out) *out = eng->impl.last_profile;
+}
+
+bool dsx_has_vision(const DsxEngine* eng) {
+    return eng ? eng->impl.has_vision : false;
+}
+
+int dsx_encode_image(DsxEngine* eng, const uint16_t* patches_bf16_pad608,
+                     uint32_t n_vit_h, uint32_t n_vit_w, uint32_t n_llm_h, uint32_t n_llm_w,
+                     const int8_t* types, uint32_t n_span_toks,
+                     uint16_t* out_embeds_bf16, double* out_ms) {
+    if (!eng) return -1;
+    return eng->impl.encode_image(patches_bf16_pad608, n_vit_h, n_vit_w, n_llm_h, n_llm_w,
+                                  types, n_span_toks, out_embeds_bf16, out_ms);
+}
+
+void dsx_set_chunk_vision(DsxEngine* eng, const int32_t* override_idx, const uint8_t* img_mask,
+                          const uint16_t* chunk_embeds_bf16, uint32_t n_img_rows, uint32_t M) {
+    if (eng) eng->impl.set_chunk_vision(override_idx, img_mask, chunk_embeds_bf16, n_img_rows, M);
 }
 
 } // extern "C"

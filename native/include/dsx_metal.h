@@ -111,6 +111,29 @@ uint32_t dsx_restore_best_prefix(DsxEngine* eng, const int32_t* prompt_ids, uint
 // Profile stats
 void dsx_get_last_profile(const DsxEngine* eng, DsxProfile* out);
 
+// Native Metal 4.1 Vision Tower (DeepSeek-V4.1 32-layer ViT + 3x3 Aligner)
+bool dsx_has_vision(const DsxEngine* eng);
+int  dsx_encode_image(
+    DsxEngine* eng,
+    const uint16_t* patches_bf16_pad608, // [n_vit_h * n_vit_w, 608]
+    uint32_t n_vit_h,
+    uint32_t n_vit_w,
+    uint32_t n_llm_h,
+    uint32_t n_llm_w,
+    const int8_t* types,                 // [n_span_toks]
+    uint32_t n_span_toks,
+    uint16_t* out_embeds_bf16,           // [n_span_toks, 5120]
+    double* out_ms
+);
+void dsx_set_chunk_vision(
+    DsxEngine* eng,
+    const int32_t* override_idx,         // [M] (-1 = text, >=0 = row in chunk_embeds_bf16)
+    const uint8_t* img_mask,             // [M] (0 = text bias, 1 = vision bias_vl)
+    const uint16_t* chunk_embeds_bf16,   // [n_img_rows, 5120]
+    uint32_t n_img_rows,
+    uint32_t M
+);
+
 #ifdef __cplusplus
 }
 #endif

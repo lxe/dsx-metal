@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use crate::burst::{BurstDrafter, BurstSource};
 use crate::ffi::DsxEngine;
+use crate::vision::EncodedImageSpan;
 
 pub const EOS_TOKEN_ID: i32 = 1;
 pub const DEEPSEEK_DIGIT0_ID: i32 = 18; // '0'..'9' == 18..=27 in DeepSeek-V4.1-Flash-1214
@@ -26,6 +27,8 @@ pub struct GenParams {
     pub prediction: Vec<i32>,
     pub prediction_esc: Vec<i32>,
     pub shadow_views: Vec<Vec<i32>>,
+    pub cache_keys: Vec<i32>,
+    pub images: Vec<EncodedImageSpan>,
 }
 
 impl Default for GenParams {
@@ -46,6 +49,8 @@ impl Default for GenParams {
             prediction: Vec::new(),
             prediction_esc: Vec::new(),
             shadow_views: Vec::new(),
+            cache_keys: Vec::new(),
+            images: Vec::new(),
         }
     }
 }
@@ -168,14 +173,30 @@ where
         eng.set_gpu_sampler(0.0, 0.0, 0);
     }
 
-    // 1. Prefix KV Cache Lookup
+    // 1. Prefix KV Cache Lookup (keyed by cache_keys so distinct images never collide!)
+    let key_slice: &[i32] = if params.cache_keys.len() == prompt_ids.len() {
+        &params.cache_keys
+    } else {
+        prompt_ids
+    };
     let t_prefill = Instant::now();
-    let (cached_len, mut mtp_seeded) = if params.use_prefix_cache {
-        eng.restore_best_prefix(prompt_ids)
+    let (mut cached_len, mut mtp_seeded) = if params.use_prefix_cache {
+        eng.restore_best_prefix(key_slice)
     } else {
         eng.reset_kv();
         (0, false)
     };
+    // Never start mid-image-span if a prefix snapshot somehow fell inside one
+    for im in &params.images {
+        let s = im.start as u32;
+        let e = (im.start + im.len) as u32;
+        if cached_len > s && cached_len < e {
+            eng.reset_kv();
+            cached_len = 0;
+            mtp_seeded = false;
+            break;
+        }
+    }
     stats.cached_tokens = cached_len;
     on_ready(cached_len);
 
@@ -227,6 +248,32 @@ where
         };
 
         let seed_mtp = (is_last || is_snap_boundary) && can_dspark;
+        if !params.images.is_empty() {
+            let chunk_start = pos as usize;
+            let chunk_end = (pos + ch) as usize;
+            let mut ov_idx = vec![-1i32; ch as usize];
+            let mut img_mask = vec![0u8; ch as usize];
+            let mut chunk_emb: Vec<u16> = Vec::new();
+            let mut n_img_rows = 0usize;
+            for im in &params.images {
+                let im_end = im.start + im.len;
+                let ov_s = chunk_start.max(im.start);
+                let ov_e = chunk_end.min(im_end);
+                if ov_s < ov_e {
+                    for p_idx in ov_s..ov_e {
+                        let local_m = p_idx - chunk_start;
+                        let src_row = p_idx - im.start;
+                        ov_idx[local_m] = n_img_rows as i32;
+                        img_mask[local_m] = 1;
+                        chunk_emb.extend_from_slice(&im.embeds_bf16[src_row * 5120..(src_row + 1) * 5120]);
+                        n_img_rows += 1;
+                    }
+                }
+            }
+            if n_img_rows > 0 {
+                eng.set_chunk_vision(&ov_idx, &img_mask, &chunk_emb, n_img_rows);
+            }
+        }
         let (sampled_tok, _ms) = eng.forward(
             &prompt_ids[pos as usize..(pos + ch) as usize],
             pos,
@@ -239,7 +286,7 @@ where
             0,
         );
         if is_snap_boundary {
-            eng.save_kv_snapshot(&prompt_ids[..pre_snap_pos as usize], seed_mtp, total_p <= 4096);
+            eng.save_kv_snapshot(&key_slice[..pre_snap_pos as usize], seed_mtp, total_p <= 4096);
         }
         if is_last {
             first_tok = if gpu_fast_path {
@@ -256,7 +303,7 @@ where
     stats.prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 
     if params.use_prefix_cache && total_p >= 32 {
-        eng.save_kv_snapshot(prompt_ids, mtp_seeded, total_p <= 4096);
+        eng.save_kv_snapshot(key_slice, mtp_seeded, total_p <= 4096);
     }
 
     // Emit first generated token

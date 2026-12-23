@@ -141,7 +141,15 @@ namespace dsx {
     X(qh2_grouped_w13_swiglu_nax_32) \
     X(qh2_grouped_w13_swiglu_nax_16) \
     X(qh2_grouped_w2_nax_32) \
-    X(qh3_grouped_w2_nax_32)
+    X(qh3_grouped_w2_nax_32) \
+    X(vit_rmsnorm) \
+    X(vit_bias_add) \
+    X(vit_rope_split) \
+    X(vit_flash_attn_hd64) \
+    X(vit_swiglu) \
+    X(vit_unfold3) \
+    X(vit_gelu_bias) \
+    X(embed_override_expand_hc)
 
 enum PsoId : uint32_t {
 #define X(name) PSO_##name,
@@ -201,13 +209,14 @@ public:
                      double([device recommendedMaxWorkingSetSize]) / (1024.0 * 1024.0 * 1024.0),
                      double([device maxBufferLength]) / (1024.0 * 1024.0 * 1024.0));
 
-        // Concatenate modular shaders 00..05 in order
-        static const char* files[6] = {
+        // Concatenate modular shaders 00..06 in order
+        static const char* files[7] = {
             "00_common.metal", "01_dense_m5.metal", "02_moe_mxfp4.metal",
-            "03_csa2_attn.metal", "04_quant_h32.metal", "05_moe_qh2.metal"
+            "03_csa2_attn.metal", "04_quant_h32.metal", "05_moe_qh2.metal",
+            "06_vision.metal"
         };
         std::ostringstream ss;
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; i < 7; ++i) {
             std::string p = shader_dir + "/" + files[i];
             std::ifstream ifs(p);
             if (!ifs) {
