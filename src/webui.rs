@@ -132,14 +132,14 @@ pub async fn props(State(state): State<Arc<ServerState>>) -> Response {
             "params": {
                 "n_predict": -1,
                 "seed": -1,
-                "temperature": 0.0,
+                "temperature": 1.0,
                 "top_k": 0,
-                "top_p": 0.95,
+                "top_p": 1.0,
                 "min_p": 0.0,
                 "max_tokens": -1,
                 "stream": true,
                 "stop": [],
-                "samplers": ["top_p", "temperature"],
+                "samplers": ["top_p", "min_p", "temperature"],
                 "chat_format": "DeepSeek V4.1",
                 "reasoning_format": "deepseek",
                 "reasoning_in_content": false,
@@ -153,11 +153,13 @@ pub async fn props(State(state): State<Arc<ServerState>>) -> Response {
         "model_alias": state.model_name,
         "role": "model",
         "modalities": { "vision": state.has_vision, "audio": false, "video": false },
-        "chat_template": "",
+        "chat_template": "{% if enable_thinking %}{% endif %}",
         "bos_token": "<｜begin▁of▁sentence｜>",
         "eos_token": "<｜end▁of▁sentence｜>",
         "build_info": concat!("dsx-metal ", env!("CARGO_PKG_VERSION"), " (Apple M5 Ultra Metal 4.1 NAX)"),
-        "ui_settings": {}
+        "ui_settings": {
+            "showAdvancedSettings": true
+        }
     }))
     .into_response()
 }

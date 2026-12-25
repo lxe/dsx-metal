@@ -374,7 +374,7 @@ where
         Err(e) => return error_response(e),
     };
     // Respect explicit caller temperature & top_p (default T=1.0, top_p=1.0 -> full GPU Coupled Gumbel-Max DSpark!)
-    let temperature = caller_temp.unwrap_or(0.0);
+    let temperature = caller_temp.unwrap_or(1.0);
     let top_p = caller_top_p.unwrap_or_else(|| {
         if temperature > 1e-4 {
             1.0
@@ -382,7 +382,13 @@ where
             req.inference_options.top_p.unwrap_or(1.0)
         }
     });
-    let seed = req.inference_options.seed.unwrap_or(42);
+    let seed = req.inference_options.seed.unwrap_or_else(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(42)
+            ^ 0x517c_c1b7
+    });
     let stream_mode = req.stream;
 
     let mut prediction = Vec::new();
