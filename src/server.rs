@@ -103,7 +103,7 @@ pub async fn serve(state: Arc<ServerState>, host: &str, port: u16) -> Result<(),
         .route("/v1/responses", post(handle_responses))
         .route("/v1/messages", post(handle_messages))
         .fallback(get(crate::webui::asset))
-        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))
+        .layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024))
         .with_state(state);
 
     let addr = format!("{host}:{port}");
@@ -273,8 +273,17 @@ where
     } else {
         String::new()
     };
-    if emit_llama_timings {
-        if let Some(obj) = body_val.as_mut().and_then(|v| v.as_object_mut()) {
+    if let Some(obj) = body_val.as_mut().and_then(|v| v.as_object_mut()) {
+        // llama.cpp WebUI (single-model mode) omits `model` on /v1/chat/completions
+        let model_missing = match obj.get("model") {
+            None | Some(serde_json::Value::Null) => true,
+            Some(serde_json::Value::String(s)) => s.trim().is_empty(),
+            _ => false,
+        };
+        if model_missing {
+            obj.insert("model".into(), serde_json::json!(state.model_name));
+        }
+        if emit_llama_timings {
             // llama.cpp WebUI sends max_tokens: -1 / seed: -1 for "unlimited / random"
             if obj.get("max_tokens").and_then(|v| v.as_i64()).is_some_and(|n| n <= 0) {
                 obj.remove("max_tokens");
@@ -286,6 +295,24 @@ where
             }
             if obj.get("seed").and_then(|v| v.as_i64()).is_some_and(|n| n < 0) {
                 obj.remove("seed");
+            }
+            if obj.get("stop").and_then(|v| v.as_array()).is_some_and(|a| a.is_empty()) {
+                obj.remove("stop");
+            }
+            if obj.get("reasoning_effort").and_then(|v| v.as_str()) == Some("off") {
+                obj.insert("reasoning_effort".into(), serde_json::json!("none"));
+            }
+            if !obj.contains_key("thinking") {
+                if let Some(et) = obj
+                    .get("chat_template_kwargs")
+                    .and_then(|k| k.get("enable_thinking"))
+                    .and_then(|b| b.as_bool())
+                {
+                    obj.insert(
+                        "thinking".into(),
+                        serde_json::json!({ "type": if et { "enabled" } else { "disabled" } }),
+                    );
+                }
             }
         }
     }
