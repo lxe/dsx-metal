@@ -273,11 +273,11 @@ kernel void hc_post_rms_pre_norm_h32(
     device bfloat* ho2 = out_h + hbase + 2u * D;
     device bfloat* ho3 = out_h + hbase + 3u * D;
 
-    float4 x_cache[5];
+    float4 x_cache[2];
     float sum_sq_h = 0.0f, sum_sq_x = 0.0f;
     #pragma unroll
-    for (uint it = 0u; it < 5u; ++it) {
-        uint d = (it * 256u + tid) * 4u;
+    for (uint it = 0u; it < 2u; ++it) {
+        uint d = (it * 640u + tid) * 4u;
         float4 s  = float4(*reinterpret_cast<device const bfloat4*>(sp + d));
         float4 r0 = float4(*reinterpret_cast<device const bfloat4*>(hr0 + d));
         float4 r1 = float4(*reinterpret_cast<device const bfloat4*>(hr1 + d));
@@ -301,14 +301,14 @@ kernel void hc_post_rms_pre_norm_h32(
         sum_sq_x += dot(xv, xv);
     }
 
-    threadgroup float sh_h[8], sh_x[8];
+    threadgroup float sh_h[20], sh_x[20];
     float sgh = simd_sum(sum_sq_h), sgx = simd_sum(sum_sq_x);
     if ((tid & 31u) == 0u) { sh_h[tid >> 5] = sgh; sh_x[tid >> 5] = sgx; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0u) {
         float th = 0.0f, tx = 0.0f;
         #pragma unroll
-        for (uint i = 0u; i < 8u; ++i) { th += sh_h[i]; tx += sh_x[i]; }
+        for (uint i = 0u; i < 20u; ++i) { th += sh_h[i]; tx += sh_x[i]; }
         out_invrms[m] = rsqrt(th / float(4u * D) + P.eps);
         sh_x[0] = rsqrt(tx / float(D) + P.eps);
     }
@@ -319,8 +319,8 @@ kernel void hc_post_rms_pre_norm_h32(
     device bfloat* xp  = out_x   + ulong(m) * D;
     device bfloat* xph = out_x_h + ulong(m) * D;
     #pragma unroll
-    for (uint it = 0u; it < 5u; ++it) {
-        uint d = (it * 256u + tid) * 4u;
+    for (uint it = 0u; it < 2u; ++it) {
+        uint d = (it * 640u + tid) * 4u;
         float4 nw = float4(*reinterpret_cast<device const bfloat4*>(next_nw + d));
         bfloat4 ob = bfloat4(nw * (x_cache[it] * inv_x));
         *reinterpret_cast<device bfloat4*>(xp + d) = ob;
@@ -371,11 +371,11 @@ kernel void moe_reduce_hc_post_rms_pre_norm_h32(
     device bfloat* ho2 = out_h + hbase + 2u * D;
     device bfloat* ho3 = out_h + hbase + 3u * D;
 
-    float4 x_cache[5];
+    float4 x_cache[2];
     float sum_sq_h = 0.0f, sum_sq_x = 0.0f;
     #pragma unroll
-    for (uint it = 0u; it < 5u; ++it) {
-        uint d = (it * 256u + tid) * 4u;
+    for (uint it = 0u; it < 2u; ++it) {
+        uint d = (it * 640u + tid) * 4u;
         float4 s = float4(*reinterpret_cast<device const bfloat4*>(sh_p + d));
         for (uint k = 0u; k < P.topk; ++k)
             if ((active_mask & (1u << k)) != 0u)
@@ -402,14 +402,14 @@ kernel void moe_reduce_hc_post_rms_pre_norm_h32(
         sum_sq_x += dot(xv, xv);
     }
 
-    threadgroup float sh_h[8], sh_x[8];
+    threadgroup float sh_h[20], sh_x[20];
     float sgh = simd_sum(sum_sq_h), sgx = simd_sum(sum_sq_x);
     if ((tid & 31u) == 0u) { sh_h[tid >> 5] = sgh; sh_x[tid >> 5] = sgx; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0u) {
         float th = 0.0f, tx = 0.0f;
         #pragma unroll
-        for (uint i = 0u; i < 8u; ++i) { th += sh_h[i]; tx += sh_x[i]; }
+        for (uint i = 0u; i < 20u; ++i) { th += sh_h[i]; tx += sh_x[i]; }
         out_invrms[m] = rsqrt(th / float(4u * D) + P.eps);
         sh_x[0] = rsqrt(tx / float(D) + P.eps);
     }
@@ -420,8 +420,8 @@ kernel void moe_reduce_hc_post_rms_pre_norm_h32(
     device bfloat* xp  = out_x   + ulong(m) * D;
     device bfloat* xph = out_x_h + ulong(m) * D;
     #pragma unroll
-    for (uint it = 0u; it < 5u; ++it) {
-        uint d = (it * 256u + tid) * 4u;
+    for (uint it = 0u; it < 2u; ++it) {
+        uint d = (it * 640u + tid) * 4u;
         float4 nw = float4(*reinterpret_cast<device const bfloat4*>(next_nw + d));
         bfloat4 ob = bfloat4(nw * (x_cache[it] * inv_x));
         *reinterpret_cast<device bfloat4*>(xp + d) = ob;
@@ -466,18 +466,24 @@ inline void qh4_gemv_impl(
                 qv[r]  = *reinterpret_cast<device const uchar4*>(wp[r] + bo);
                 scv[r] = float(sp[r][sb]);
             }
+            float4 xv[M_S];
+            #pragma unroll
+            for (uint m = 0u; m < M_S; ++m)
+                xv[m] = float4(*reinterpret_cast<device const bfloat4*>(X + ulong(m) * K + k));
             #pragma unroll
             for (uint r = 0u; r < ROWS; ++r) {
-                float4 wl = decode_q4g_4(qv[r].x, qv[r].y);
-                float4 wh = decode_q4g_4(qv[r].z, qv[r].w);
-                float sc = scv[r];
+                float4 wl = decode_q4g_4(qv[r].x, qv[r].y) * scv[r];
                 #pragma unroll
-                for (uint m = 0u; m < M_S; ++m) {
-                    device const bfloat* xp = X + ulong(m) * K + k;
-                    float4 xl = float4(*reinterpret_cast<device const bfloat4*>(xp));
-                    float4 xh = float4(*reinterpret_cast<device const bfloat4*>(xp + 4u));
-                    acc[r][m] += (dot(xl, wl) + dot(xh, wh)) * sc;
-                }
+                for (uint m = 0u; m < M_S; ++m) acc[r][m] += dot(xv[m], wl);
+            }
+            #pragma unroll
+            for (uint m = 0u; m < M_S; ++m)
+                xv[m] = float4(*reinterpret_cast<device const bfloat4*>(X + ulong(m) * K + k + 4u));
+            #pragma unroll
+            for (uint r = 0u; r < ROWS; ++r) {
+                float4 wh = decode_q4g_4(qv[r].z, qv[r].w) * scv[r];
+                #pragma unroll
+                for (uint m = 0u; m < M_S; ++m) acc[r][m] += dot(xv[m], wh);
             }
         }
     }
@@ -669,6 +675,97 @@ DEF_QH4_WOA(1, 2)  DEF_QH4_WOA(2, 2)  DEF_QH4_WOA(3, 2)  DEF_QH4_WOA(4, 2)  DEF_
 DEF_QH4_WOA(6, 1)  DEF_QH4_WOA(7, 1)  DEF_QH4_WOA(8, 1)  DEF_QH4_WOA(9, 1)
 DEF_QH4_WOA(10, 1) DEF_QH4_WOA(11, 1) DEF_QH4_WOA(12, 1)
 #undef DEF_QH4_WOA
+
+// Fused Grouped QH4 wo_a + Inline Hadamard-32 (8 SGs x 4 rows = 32 rows/TG, half4 ALU!)
+// Eliminates 43 standalone hadamard32 dispatches + 43 full-GPU barriers per forward/draft!
+template <uint M_S, uint PASS_ROWS>
+inline void qh4_wo_a_h32_impl(
+    device const bfloat* O, device const uchar* W, device const half* S, device bfloat* Y,
+    constant GroupParams& P, threadgroup float* sm, uint lane, uint sg, uint2 tg
+) {
+    const uint g = tg.y, blk_r0 = tg.x * 32u;
+    if (g >= P.G || blk_r0 >= P.R) return;
+    const uint D = P.D, Dh = D >> 1, Db = D >> 5;
+    const ulong o_stride = ulong(P.G) * D;
+    const uint out_N = P.G * P.R;
+    const uint lk = lane * 8u, lb = lane * 4u, lsb = lane >> 2;
+
+    constexpr uint N_PASS = 4u / PASS_ROWS;
+    #pragma unroll
+    for (uint pass = 0u; pass < N_PASS; ++pass) {
+        const uint local_r0 = sg * 4u + pass * PASS_ROWS;
+        const uint r0 = blk_r0 + local_r0;
+        float acc[PASS_ROWS][M_S];
+        #pragma unroll
+        for (uint r = 0u; r < PASS_ROWS; ++r)
+            #pragma unroll
+            for (uint m = 0u; m < M_S; ++m) acc[r][m] = 0.0f;
+
+        device const uchar* wp[PASS_ROWS];
+        device const half*  sp[PASS_ROWS];
+        #pragma unroll
+        for (uint r = 0u; r < PASS_ROWS; ++r) {
+            uint gr = g * P.R + min(r0 + r, P.R - 1u);
+            wp[r] = W + ulong(gr) * Dh;
+            sp[r] = S + ulong(gr) * Db;
+        }
+        for (uint kb = 0u; kb < D; kb += 256u) {
+            uint k = kb + lk, bo = (kb >> 1) + lb, sb = (kb >> 5) + lsb;
+            uchar4 qv[PASS_ROWS];
+            float  scv[PASS_ROWS];
+            #pragma unroll
+            for (uint r = 0u; r < PASS_ROWS; ++r) {
+                qv[r]  = *reinterpret_cast<device const uchar4*>(wp[r] + bo);
+                scv[r] = float(sp[r][sb]);
+            }
+            float4 xv[M_S];
+            #pragma unroll
+            for (uint m = 0u; m < M_S; ++m)
+                xv[m] = float4(*reinterpret_cast<device const bfloat4*>(O + ulong(m) * o_stride + ulong(g) * D + k));
+            #pragma unroll
+            for (uint r = 0u; r < PASS_ROWS; ++r) {
+                float4 wl = decode_q4g_4(qv[r].x, qv[r].y) * scv[r];
+                #pragma unroll
+                for (uint m = 0u; m < M_S; ++m) acc[r][m] += dot(xv[m], wl);
+            }
+            #pragma unroll
+            for (uint m = 0u; m < M_S; ++m)
+                xv[m] = float4(*reinterpret_cast<device const bfloat4*>(O + ulong(m) * o_stride + ulong(g) * D + k + 4u));
+            #pragma unroll
+            for (uint r = 0u; r < PASS_ROWS; ++r) {
+                float4 wh = decode_q4g_4(qv[r].z, qv[r].w) * scv[r];
+                #pragma unroll
+                for (uint m = 0u; m < M_S; ++m) acc[r][m] += dot(xv[m], wh);
+            }
+        }
+        #pragma unroll
+        for (uint r = 0u; r < PASS_ROWS; ++r) {
+            #pragma unroll
+            for (uint m = 0u; m < M_S; ++m) {
+                float s = simd_sum(acc[r][m]);
+                if (lane == 0u) sm[m * 32u + local_r0 + r] = float(bfloat(s));
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint m = sg; m < M_S; m += 8u) {
+        float v = fwht32_lane1(sm[m * 32u + lane], lane);
+        Y[ulong(m) * out_N + (g * P.R + blk_r0 + lane)] = bfloat(v);
+    }
+}
+
+#define DEF_QH4_WOA_H32(M, PR) \
+kernel void qh4_wo_a_h32_m##M( \
+    device const bfloat* O [[buffer(0)]], device const uchar* W [[buffer(1)]], \
+    device const half*   S [[buffer(2)]], device bfloat*      Y [[buffer(3)]], \
+    constant GroupParams& P [[buffer(4)]], uint lane [[thread_index_in_simdgroup]], \
+    uint sg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]] \
+) { threadgroup float sm[(M) * 32]; qh4_wo_a_h32_impl<M, PR>(O, W, S, Y, P, sm, lane, sg, tg); }
+
+DEF_QH4_WOA_H32(1, 2)  DEF_QH4_WOA_H32(2, 2)  DEF_QH4_WOA_H32(3, 2)  DEF_QH4_WOA_H32(4, 2)  DEF_QH4_WOA_H32(5, 2)
+DEF_QH4_WOA_H32(6, 1)  DEF_QH4_WOA_H32(7, 1)  DEF_QH4_WOA_H32(8, 1)  DEF_QH4_WOA_H32(9, 1)
+DEF_QH4_WOA_H32(10, 1) DEF_QH4_WOA_H32(11, 1) DEF_QH4_WOA_H32(12, 1)
+#undef DEF_QH4_WOA_H32
 
 // Fused QH4 Shared Expert W1 + W3 + Clamped SwiGLU (half-streamed!)
 template <uint M_S, uint ROWS>

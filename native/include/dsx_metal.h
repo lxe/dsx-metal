@@ -33,6 +33,7 @@ typedef struct {
     bool     quant_dense;     // H32 + Lloyd-Max QH4 (4.50 bpw) for dense FP8 projections + LM head
     uint32_t moe_quant_mode;  // 0=lossless MXFP4, 1=QH25 (w1/w3 QH2 + w2 QH3), 2=QH2 (all QH2)
     float    swift_thresh;    // 0.0=off; >0=Verify-Consensus singleton-tail rank>=4 pruning threshold
+    uint32_t safe_draft_k;    // 0=off (use swift_thresh); >0=SafeHighK (100+k=distance-decaying + free union reuse)
 } DsxConfig;
 
 typedef struct {

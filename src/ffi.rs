@@ -32,6 +32,7 @@ struct DsxConfig {
     quant_dense: bool,
     moe_quant_mode: u32,
     swift_thresh: f32,
+    safe_draft_k: u32,
 }
 
 #[repr(C)]
@@ -174,6 +175,7 @@ impl DsxEngine {
         quant_dense: bool,
         moe_quant_mode: u32,
         swift_thresh: f32,
+        safe_draft_k: u32,
         engram: &EngramTables,
     ) -> Result<Self, String> {
         let c_model = CString::new(model_dir.to_string_lossy().as_ref()).map_err(|e| e.to_string())?;
@@ -201,6 +203,7 @@ impl DsxEngine {
             quant_dense,
             moe_quant_mode,
             swift_thresh,
+            safe_draft_k,
         };
 
         let raw = unsafe { dsx_create(&cfg) };
@@ -218,7 +221,7 @@ impl DsxEngine {
             max_seq_len,
             max_chunk,
             has_shortlist: !engram.shortlist_ids.is_empty(),
-            is_quantized: quant_dense || moe_quant_mode > 0 || swift_thresh > 0.0,
+            is_quantized: quant_dense || moe_quant_mode > 0 || swift_thresh > 0.0 || safe_draft_k > 0,
             in_shortlist,
         })
     }

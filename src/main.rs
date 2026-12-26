@@ -63,9 +63,13 @@ struct Cli {
     #[arg(long, default_value = "none")]
     moe_quant: String,
 
-    /// Verify-Consensus singleton-tail Swift routing threshold (0.0=off, recommended 0.68-0.75)
-    #[arg(long, default_value_t = 0.0)]
-    swift_k: f32,
+    /// Verify-Consensus singleton-tail Swift routing threshold (0.0=off; default 0.90 in --turbo when safe-draft-k=0)
+    #[arg(long)]
+    swift_k: Option<f32>,
+
+    /// Distance-decaying SafeHighK draft routing (0=off, 104=anchor Top-6 + drafts 4/3/2 + free union reuse)
+    #[arg(long)]
+    safe_draft_k: Option<u32>,
 
     /// Turbo preset (high-quality M5 Ultra speedup): --quant-dense --moe-quant qh25 --swift-k 0.90
     #[arg(long, default_value_t = false)]
@@ -174,12 +178,13 @@ async fn main() {
         "none" | "mxfp4" => 0,
         other => panic!("Invalid --moe-quant value '{other}' (expected: none, qh25, qh2)"),
     };
-    let swift_thresh = if cli.swift_k > 0.0 {
-        cli.swift_k
-    } else if cli.turbo {
-        0.90
-    } else {
-        0.0
+    let swift_thresh = match cli.swift_k {
+        Some(v) => v,
+        None => if cli.turbo { 0.90 } else { 0.0 },
+    };
+    let safe_draft_k = match cli.safe_draft_k {
+        Some(v) => v,
+        None => 0,
     };
 
     let tok = load_tokenizer(&cli.model_dir).expect("load tokenizer");
@@ -196,6 +201,7 @@ async fn main() {
         quant_dense,
         moe_quant_mode,
         swift_thresh,
+        safe_draft_k,
         &engram,
     )
     .expect("initialize DsxEngine");
@@ -412,6 +418,25 @@ async fn main() {
                 w_st.prompt_tokens.saturating_sub(w_st.cached_tokens),
                 w_st.prefill_ms
             );
+            // 2K-Context DSpark Decode (tests 4-head shared-KV CSA2 + anchor-shared indexer reuse at real 2K context!)
+            let long_prompt = format!("{text}\n\nWrite a detailed 3-paragraph explanation of how KV caching and speculative decoding interact on unified memory GPUs.");
+            let long_ids = encode_chat_prompt(&tok, &long_prompt, false).expect("encode long");
+            let long_dspark_p = GenParams {
+                max_tokens: gen_tokens.min(128),
+                temperature: 0.0,
+                use_dspark: true,
+                use_tree: true,
+                use_ngram: true,
+                use_prefix_cache: false,
+                ced_prefill: !cli.no_ced,
+                ..Default::default()
+            };
+            let (_ld_ids, ld_st) = run_generation(&mut engine, &long_ids, &long_dspark_p, |_| true);
+            eprintln!(
+                "[bench] 2K-Context DSpark Decode ({} ctx -> {} tok): {:.1}ms ({:.1} tok/s | {:.2} tok/step | draft={:.1}ms verify={:.1}ms)",
+                ld_st.prompt_tokens, ld_st.generated_tokens, ld_st.decode_ms, ld_st.decode_tok_s(),
+                ld_st.avg_tokens_per_step(), ld_st.draft_gpu_ms, ld_st.verify_gpu_ms
+            );
 
             // 2. Direct Code Generation (thinking=false) — Serial M=1 vs DSpark+Tree+Ngram!
             let code_prompt = "Write a complete, well-structured Rust implementation of an LRU cache with O(1) get and put operations using a doubly-linked list and HashMap, plus unit tests.";
@@ -445,6 +470,13 @@ async fn main() {
                 ..Default::default()
             };
             let (_c_ids, c_st) = run_generation(&mut engine, &code_ids, &code_p, |_| true);
+            if cli.profile {
+                let p = engine.last_profile();
+                eprintln!(
+                    "[profile verify] total={:.2}ms | engram_wait={:.2} engram_gpu={:.2} hc={:.2} qkv={:.2} idx={:.2} csa2={:.2} attn_o={:.2} moe={:.2} head={:.2}",
+                    p.total_gpu_ms, p.engram_wait_ms, p.engram_ms, p.hc_ms, p.attn_qkv_ms, p.indexer_ms, p.csa2_ms, p.attn_o_ms, p.moe_routed_ms, p.head_ms
+                );
+            }
             eprintln!(
                 "[bench] Direct Coding DSpark+Tree+Ngram ({} tok): {:.1}ms ({:.1} tok/s | {:.2} tok/step | draft={:.1}ms verify={:.1}ms | tree_alt={} ngram={})",
                 c_st.generated_tokens, c_st.decode_ms, c_st.decode_tok_s(),
@@ -496,7 +528,7 @@ async fn main() {
             );
 
             // 5. Multi-Hunk Rust File Edit (Wide M<=128 BurstEdit benchmark, T=0.0 and T=1.0!)
-            let sample_rs = std::fs::read_to_string("src/engram.rs").unwrap_or_default();
+            let sample_rs = if cli.profile { String::new() } else { std::fs::read_to_string("src/engram.rs").unwrap_or_default() };
             if !sample_rs.is_empty() {
                 let edit_prompt = format!(
                     "Return the complete Rust file below verbatim, changing ONLY the constant `EXPECTED_COMP_VOCAB` comment to say `// Verified 1214 table`. Output only the full Rust code:\n\n```rust\n{}\n```",

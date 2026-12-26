@@ -216,61 +216,124 @@ kernel void moe_gate_select_and_dedup(
     if (m == 0u && lane == 0u) {
         uint npairs = P.M * P.topk;
         uint n_uniq = 0u;
-        for (uint i = 0u; i < npairs; ++i) {
-            uint e = tg_exp[i];
-            uint slot = n_uniq;
-            for (uint j = 0u; j < n_uniq; ++j) if (u_exp[j] == e) { slot = j; break; }
-            if (slot == n_uniq) {
-                u_exp[slot] = e;
-                u_cnt[slot] = 0u;
-                ++n_uniq;
-            }
-            p_slot[i] = slot;
-            u_cnt[slot] += 1u;
-        }
-
-        // SafeHighK Verify-Consensus Singleton-Tail Swift Pruning:
-        // Anchor token (t == 0) is ALWAYS 100% exact Top-6 (zero KV poisoning!).
-        // Shared experts (u_cnt >= 2) are ALWAYS kept (0 extra BW!).
-        // Only prune singleton (u_cnt == 1) draft tail experts below swift_thresh * s0!
-        uint min_rk = (P.swift_thresh >= 1.02f) ? 2u : ((P.swift_thresh >= 0.78f) ? 3u : 4u);
-        for (uint t = 0u; t < P.M; ++t) tok_denom[t] = 1e-20f;
-        for (uint i = 0u; i < npairs; ++i) {
-            uint t = i / P.topk;
-            uint rk = i - t * P.topk;
-            uint keep = 1u;
-            if (t > 0u && P.swift_thresh > 0.0f && P.topk == 6u && rk >= min_rk && u_cnt[p_slot[i]] == 1u
-                && tg_s[i] < P.swift_thresh * tg_s0[t]) {
-                keep = 0u;
-            }
-            p_keep[i] = keep;
-            pair_active[i] = keep;
-            if (keep != 0u) tok_denom[t] += tg_s[i];
-        }
-
-        // Compact kept unique experts into dedup[0..out_uniq-1]
         uint out_uniq = 0u;
-        for (uint j = 0u; j < n_uniq; ++j) slot_map[j] = 0xFFFFFFFFu;
-        for (uint i = 0u; i < npairs; ++i) {
-            if (p_keep[i] == 0u) continue;
-            uint s = p_slot[i];
-            uint ds = slot_map[s];
-            if (ds == 0xFFFFFFFFu) {
-                ds = out_uniq++;
-                slot_map[s] = ds;
-                dedup[ds].exp_id = u_exp[s];
-                dedup[ds].count = 0u;
+        for (uint t = 0u; t < P.M; ++t) tok_denom[t] = 1e-20f;
+
+        if (P.safe_draft_k > 0u && P.topk == 6u) {
+            // Distance-Decaying SafeHighK + FREE Union Reuse (+ optional Score Floor for >=200):
+            // - Phase 2a: Anchor t==0 ALWAYS commits 100% exact Top-6 (zero KV poisoning!).
+            //   Draft tokens t>=1 commit distance-decaying top-req experts into the batch union;
+            //   tree alt leaves (t >= P.tree_trunk) run at depth=1 for high branch accuracy.
+            //   In score-gated mode (>=200), also commits any expert with score >= 0.85 * s0!
+            // - Phase 2b: Every token gets ALL of its Top-6 experts already in the union FOR FREE!
+            const bool floor3      = (P.safe_draft_k >= 210u);
+            const bool score_gated = (P.safe_draft_k >= 200u);
+            const bool decay_mode  = (P.safe_draft_k >= 100u);
+            const uint base_k = floor3 ? (P.safe_draft_k - 210u)
+                              : (score_gated ? (P.safe_draft_k - 200u)
+                              : (decay_mode ? (P.safe_draft_k - 100u) : P.safe_draft_k));
+            const uint dk = min(base_k, P.topk);
+            const uint min_req = floor3 ? 3u : 1u;
+            for (uint t = 0u; t < P.M; ++t) {
+                uint req = P.topk;
+                if (t > 0u) {
+                    if (decay_mode) {
+                        uint depth = (P.tree_trunk > 0u && t >= P.tree_trunk) ? 1u : t;
+                        uint drop  = min(depth - 1u, 2u);
+                        req = max((dk > drop) ? (dk - drop) : 1u, min_req);
+                    } else {
+                        req = dk;
+                    }
+                }
+                float s_floor = score_gated ? (0.85f * tg_s0[t]) : 1e30f;
+                for (uint k = 0u; k < P.topk; ++k) {
+                    if (k >= req && tg_s[t * P.topk + k] < s_floor) continue;
+                    uint e = tg_exp[t * P.topk + k];
+                    uint slot = out_uniq;
+                    for (uint j = 0u; j < out_uniq; ++j) if (dedup[j].exp_id == e) { slot = j; break; }
+                    if (slot == out_uniq) {
+                        dedup[out_uniq].exp_id = e;
+                        dedup[out_uniq].count = 0u;
+                        ++out_uniq;
+                    }
+                }
             }
-            uint c = dedup[ds].count;
-            if (c < 12u) {
+            for (uint i = 0u; i < npairs; ++i) {
                 uint t = i / P.topk;
-                dedup[ds].tok[c]     = t;
-                dedup[ds].pair_id[c] = i;
-                dedup[ds].w[c]       = (tg_s[i] / tok_denom[t]) * P.route_scale;
-                dedup[ds].count      = c + 1u;
+                uint e = tg_exp[i];
+                uint ds = 0xFFFFFFFFu;
+                for (uint j = 0u; j < out_uniq; ++j) if (dedup[j].exp_id == e) { ds = j; break; }
+                p_slot[i] = ds;
+                uint keep = (ds != 0xFFFFFFFFu) ? 1u : 0u;
+                p_keep[i] = keep;
+                pair_active[i] = keep;
+                if (keep != 0u) tok_denom[t] += tg_s[i];
+            }
+            for (uint i = 0u; i < npairs; ++i) {
+                if (p_keep[i] == 0u) continue;
+                uint ds = p_slot[i];
+                uint c = dedup[ds].count;
+                if (c < 12u) {
+                    uint t = i / P.topk;
+                    dedup[ds].tok[c]     = t;
+                    dedup[ds].pair_id[c] = i;
+                    dedup[ds].w[c]       = (tg_s[i] / tok_denom[t]) * P.route_scale;
+                    dedup[ds].count      = c + 1u;
+                }
+            }
+        } else {
+            for (uint i = 0u; i < npairs; ++i) {
+                uint e = tg_exp[i];
+                uint slot = n_uniq;
+                for (uint j = 0u; j < n_uniq; ++j) if (u_exp[j] == e) { slot = j; break; }
+                if (slot == n_uniq) {
+                    u_exp[slot] = e;
+                    u_cnt[slot] = 0u;
+                    ++n_uniq;
+                }
+                p_slot[i] = slot;
+                u_cnt[slot] += 1u;
+            }
+
+            // Verify-Consensus Singleton-Tail Swift Pruning (fallback when safe_draft_k == 0):
+            uint min_rk = (P.swift_thresh >= 1.02f) ? 2u : ((P.swift_thresh >= 0.78f) ? 3u : 4u);
+            for (uint i = 0u; i < npairs; ++i) {
+                uint t = i / P.topk;
+                uint rk = i - t * P.topk;
+                uint keep = 1u;
+                if (t > 0u && P.swift_thresh > 0.0f && P.topk == 6u && rk >= min_rk && u_cnt[p_slot[i]] == 1u
+                    && tg_s[i] < P.swift_thresh * tg_s0[t]) {
+                    keep = 0u;
+                }
+                p_keep[i] = keep;
+                pair_active[i] = keep;
+                if (keep != 0u) tok_denom[t] += tg_s[i];
+            }
+
+            // Compact kept unique experts into dedup[0..out_uniq-1]
+            for (uint j = 0u; j < n_uniq; ++j) slot_map[j] = 0xFFFFFFFFu;
+            for (uint i = 0u; i < npairs; ++i) {
+                if (p_keep[i] == 0u) continue;
+                uint s = p_slot[i];
+                uint ds = slot_map[s];
+                if (ds == 0xFFFFFFFFu) {
+                    ds = out_uniq++;
+                    slot_map[s] = ds;
+                    dedup[ds].exp_id = u_exp[s];
+                    dedup[ds].count = 0u;
+                }
+                uint c = dedup[ds].count;
+                if (c < 12u) {
+                    uint t = i / P.topk;
+                    dedup[ds].tok[c]     = t;
+                    dedup[ds].pair_id[c] = i;
+                    dedup[ds].w[c]       = (tg_s[i] / tok_denom[t]) * P.route_scale;
+                    dedup[ds].count      = c + 1u;
+                }
             }
         }
         ind_w13[0] = (2304u + 7u) / 8u; ind_w13[1] = out_uniq; ind_w13[2] = 1u;
+        ind_w13[3] = 2304u / 32u;       ind_w13[4] = out_uniq; ind_w13[5] = 1u;
         ind_w2[0]  = (5120u + 7u) / 8u; ind_w2[1]  = out_uniq; ind_w2[2]  = 1u;
     }
 }

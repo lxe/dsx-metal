@@ -574,6 +574,17 @@ kernel void indexer_select_topk_fast(
     }
 }
 
+// Broadcast anchor m=0 top-k compressed indices to draft slots m=1..M-1 (100% causally valid!)
+kernel void indexer_broadcast_anchor_topk(
+    device int*             out_idx [[buffer(0)]],
+    constant IndexerParams& P       [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]] // (t 0..topk-1, m_off 0..M-2)
+) {
+    uint t = gid.x, m = gid.y + 1u;
+    if (t >= P.topk || m >= P.M) return;
+    out_idx[ulong(m) * P.topk + t] = out_idx[t];
+}
+
 // ----------------------------------------------------------------------------
 // 4. CSA2 Attention: 8-SG Split-K Decode (M<=12) & 64-Head 1-Pass NAX Prefill
 // ----------------------------------------------------------------------------
@@ -713,7 +724,8 @@ kernel void csa2_sparse_attn_decode(
     }
 }
 
-// 1-pass 64-Head CSA2 QK^T (NAX 64x64x32), Softmax, PV (NAX 64x64x32 + Inverse RoPE)
+// 1-pass 64-Head CSA2 QK^T (NAX 64x64x32), Softmax, PV (NAX 64x64x32 + Inverse RoPE + Inline H32)
+// Reads shared MQA win_kv + comp_kv ONCE for all 64 heads (64x less KV bandwidth than scalar decode!)
 kernel void csa2_qk_64x64_nax(
     device const bfloat* Q        [[buffer(0)]],
     device const bfloat* win_kv   [[buffer(1)]],
@@ -721,15 +733,18 @@ kernel void csa2_qk_64x64_nax(
     device const int*    comp_idx [[buffer(3)]],
     device bfloat*       scores   [[buffer(4)]], // [M, 64, stride_k]
     constant Csa2MmaParams& P     [[buffer(5)]],
+    device const bfloat* alt_ckv  [[buffer(6)]],
     uint tid [[thread_index_in_threadgroup]],
     uint2 tg [[threadgroup_position_in_grid]]    // (k_blk, m)
 ) {
     constexpr int BM = 64, BN = 64, BK = 32;
     const uint m = tg.y, k_base = tg.x * 64u;
     if (m >= P.M || k_base >= P.stride_k) return;
-    const uint cur_pos = P.start_pos + m;
+    const bool use_linear = (P.is_prefill & 1u) != 0u;
+    const bool is_leaf = (P.trunk_len > 0u && m >= P.trunk_len);
+    const uint cur_pos = is_leaf ? (P.start_pos + 1u) : (P.start_pos + m);
     uint win_start = (cur_pos + 1u > P.win_size) ? (cur_pos + 1u - P.win_size) : 0u;
-    if (P.is_prefill) win_start = max(win_start, P.win_base_pos);
+    if (use_linear) win_start = max(win_start, P.win_base_pos);
     const uint n_win = cur_pos + 1u - win_start;
     const uint total_k = n_win + P.topk_comp;
 
@@ -744,11 +759,22 @@ kernel void csa2_qk_64x64_nax(
         if (ki < n_win) {
             uint pos = win_start + ki;
             kv_is_comp[tid] = 0;
-            kv_slot[tid] = int(P.is_prefill ? (pos - P.win_base_pos) : (pos & 255u));
+            kv_slot[tid] = int((is_leaf && pos == cur_pos) ? ((P.start_pos - P.win_base_pos) + m)
+                                                           : (use_linear ? (pos - P.win_base_pos) : (pos & 255u)));
         } else if (ki < total_k && P.topk_comp > 0u) {
             int ci = comp_idx[ulong(m) * P.topk_comp + (ki - n_win)];
-            kv_is_comp[tid] = (ci >= 0) ? 1 : -1;
-            kv_slot[tid] = ci;
+            if (ci >= 0) {
+                if (is_leaf && uint(ci) == P.alt_comp_pos) {
+                    kv_is_comp[tid] = 2;
+                    kv_slot[tid] = int(m - P.trunk_len);
+                } else {
+                    kv_is_comp[tid] = 1;
+                    kv_slot[tid] = ci;
+                }
+            } else {
+                kv_is_comp[tid] = -1;
+                kv_slot[tid] = -1;
+            }
         } else {
             kv_is_comp[tid] = -1;
             kv_slot[tid] = -1;
@@ -776,7 +802,7 @@ kernel void csa2_qk_64x64_nax(
         threadgroup bfloat* dk = Ks + row * BK + col;
         int kind = kv_is_comp[row];
         if (kind >= 0) {
-            device const bfloat* kp = (kind == 0 ? win_kv : comp_kv) + ulong(kv_slot[row]) * 512u + kb + col;
+            device const bfloat* kp = (kind == 0 ? win_kv : (kind == 1 ? comp_kv : alt_ckv)) + ulong(kv_slot[row]) * 512u + kb + col;
             *reinterpret_cast<threadgroup uint4*>(dk + 0u) = *reinterpret_cast<device const uint4*>(kp + 0u);
             *reinterpret_cast<threadgroup uint4*>(dk + 8u) = *reinterpret_cast<device const uint4*>(kp + 8u);
         } else {
@@ -837,15 +863,19 @@ kernel void csa2_pv_64x64_nax(
     device const float*  freqs    [[buffer(4)]],
     device bfloat*       O        [[buffer(5)]], // [M, 64, 512]
     constant Csa2MmaParams& P     [[buffer(6)]],
+    device const bfloat* alt_ckv  [[buffer(7)]],
     uint tid [[thread_index_in_threadgroup]],
     uint2 tg [[threadgroup_position_in_grid]]    // (d_blk 0..7, m)
 ) {
     constexpr int BM = 64, BN = 64, BK = 32;
     const uint m = tg.y, d_base = tg.x * 64u;
     if (m >= P.M) return;
-    const uint cur_pos = P.start_pos + m;
+    const bool use_linear = (P.is_prefill & 1u) != 0u;
+    const bool do_h32     = (P.is_prefill & 2u) != 0u;
+    const bool is_leaf = (P.trunk_len > 0u && m >= P.trunk_len);
+    const uint cur_pos = is_leaf ? (P.start_pos + 1u) : (P.start_pos + m);
     uint win_start = (cur_pos + 1u > P.win_size) ? (cur_pos + 1u - P.win_size) : 0u;
-    if (P.is_prefill) win_start = max(win_start, P.win_base_pos);
+    if (use_linear) win_start = max(win_start, P.win_base_pos);
     const uint n_win = cur_pos + 1u - win_start;
     const uint total_k = n_win + P.topk_comp;
 
@@ -876,13 +906,18 @@ kernel void csa2_pv_64x64_nax(
         int kind = -1, slot = -1;
         if (ki < n_win) {
             uint pos = win_start + ki;
-            kind = 0; slot = int(P.is_prefill ? (pos - P.win_base_pos) : (pos & 255u));
+            kind = 0;
+            slot = int((is_leaf && pos == cur_pos) ? ((P.start_pos - P.win_base_pos) + m)
+                                                   : (use_linear ? (pos - P.win_base_pos) : (pos & 255u)));
         } else if (ki < total_k && P.topk_comp > 0u) {
-            slot = comp_idx[ulong(m) * P.topk_comp + (ki - n_win)];
-            if (slot >= 0) kind = 1;
+            int ci = comp_idx[ulong(m) * P.topk_comp + (ki - n_win)];
+            if (ci >= 0) {
+                if (is_leaf && uint(ci) == P.alt_comp_pos) { kind = 2; slot = int(m - P.trunk_len); }
+                else                                       { kind = 1; slot = ci; }
+            }
         }
         if (kind >= 0) {
-            device const bfloat* vp = (kind == 0 ? win_kv : comp_kv) + ulong(slot) * 512u + d_base + v_col;
+            device const bfloat* vp = (kind == 0 ? win_kv : (kind == 1 ? comp_kv : alt_ckv)) + ulong(slot) * 512u + d_base + v_col;
             *reinterpret_cast<threadgroup uint4*>(dv + 0u) = *reinterpret_cast<device const uint4*>(vp + 0u);
             *reinterpret_cast<threadgroup uint4*>(dv + 8u) = *reinterpret_cast<device const uint4*>(vp + 8u);
         } else {
@@ -909,8 +944,23 @@ kernel void csa2_pv_64x64_nax(
             float x0 = float(Cs[h * 64u + 2u * pair]);
             float x1 = float(Cs[h * 64u + 2u * pair + 1u]);
             float c = fp[2u * pair], s = -fp[2u * pair + 1u];
-            O[(ulong(m) * 64u + h) * 512u + 448u + 2u * pair]      = bfloat(x0 * c - x1 * s);
-            O[(ulong(m) * 64u + h) * 512u + 448u + 2u * pair + 1u] = bfloat(x0 * s + x1 * c);
+            Cs[h * 64u + 2u * pair]      = bfloat(x0 * c - x1 * s);
+            Cs[h * 64u + 2u * pair + 1u] = bfloat(x0 * s + x1 * c);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (do_h32) {
+        // Inline 32-point FWHT directly from Cs -> O (eliminates 40 hadamard32(32768) dispatches & barriers!)
+        uint sg = tid >> 5, lane = tid & 31u;
+        for (uint blk = sg; blk < 128u; blk += 4u) {
+            uint h = blk >> 1, c0 = (blk & 1u) * 32u;
+            float v = float(Cs[h * 64u + c0 + lane]);
+            #pragma unroll
+            for (uint s = 1u; s <= 16u; s <<= 1) {
+                float p = simd_shuffle_xor(v, s);
+                v = ((lane & s) == 0u) ? (v + p) : (p - v);
+            }
+            O[(ulong(m) * 64u + h) * 512u + d_base + c0 + lane] = bfloat(v);
         }
     } else {
         for (uint idx = tid; idx < uint(BM * BN); idx += 128u) {
@@ -989,6 +1039,25 @@ kernel void dspark_attn(
         };
         a0 = inv_rot4(a0, fp + 0u);  a1 = inv_rot4(a1, fp + 4u);
         a2 = inv_rot4(a2, fp + 8u);  a3 = inv_rot4(a3, fp + 12u);
+    }
+    if ((P.is_prefill & 2u) != 0u) {
+        // Exact 32-point FWHT across (lane, lane^1) — eliminates 3 barriers & 3 hadamard32(32768) dispatches per draft!
+        a0 = float4(bfloat4(a0)); a1 = float4(bfloat4(a1));
+        a2 = float4(bfloat4(a2)); a3 = float4(bfloat4(a3));
+        auto h4 = [](float4 v) -> float4 {
+            float4 s1 = float4(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
+            return float4(s1.x + s1.z, s1.y + s1.w, s1.x - s1.z, s1.y - s1.w);
+        };
+        a0 = h4(a0); a1 = h4(a1); a2 = h4(a2); a3 = h4(a3);
+        float4 t0 = a0 + a1, t1 = a0 - a1, t2 = a2 + a3, t3 = a2 - a3;
+        float4 u0 = t0 + t2, u1 = t1 + t3, u2 = t0 - t2, u3 = t1 - t3;
+        float4 p0 = simd_shuffle_xor(u0, 1u), p1 = simd_shuffle_xor(u1, 1u);
+        float4 p2 = simd_shuffle_xor(u2, 1u), p3 = simd_shuffle_xor(u3, 1u);
+        bool hi16 = (lane & 1u) != 0u;
+        a0 = hi16 ? (p0 - u0) : (u0 + p0);
+        a1 = hi16 ? (p1 - u1) : (u1 + p1);
+        a2 = hi16 ? (p2 - u2) : (u2 + p2);
+        a3 = hi16 ? (p3 - u3) : (u3 + p3);
     }
     device bfloat* op = O + (ulong(m) * P.H + h) * 512u + lane * 16u;
     *reinterpret_cast<device bfloat4*>(op + 0u)  = bfloat4(a0);

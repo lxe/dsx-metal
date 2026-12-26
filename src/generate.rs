@@ -493,9 +493,9 @@ where
             if want_tree && best_k >= 1 && best_k <= 4 && alt_probs[0] >= 0.15 && alts[0] != drafts[0] {
                 let p_miss0 = (1.0 - trunk_cum[1]).max(0.0);
                 let gain_alt0 = (alt_probs[0] as f64).min(p_miss0);
-                let m_tree = (best_k + 2).min(7);
-                let rate_tree = (trunk_exp[best_k] + gain_alt0) / (t_d + ema_fwd[m_tree]);
-                if rate_tree > best_rate {
+                let m_tree1 = (best_k + 2).min(7);
+                let rate_tree1 = (trunk_exp[best_k] + gain_alt0) / (t_d + ema_fwd[m_tree1]);
+                if rate_tree1 > best_rate {
                     best_n_alt = 1;
                 }
             }
@@ -511,11 +511,15 @@ where
                 }
             }
             verify_buf.extend_from_slice(&dvec);
-            if best_n_alt == 1 {
+            if best_n_alt >= 1 {
                 trunk_len = verify_buf.len() as u32;
                 verify_buf.push(alts[0]);
                 alt_toks[0] = alts[0];
-                n_alt = 1;
+                if best_n_alt == 2 {
+                    verify_buf.push(alts[1]);
+                    alt_toks[1] = alts[1];
+                }
+                n_alt = best_n_alt;
             }
         }
 

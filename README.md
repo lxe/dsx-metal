@@ -4,9 +4,9 @@ Bare-metal Rust + Metal 4.1 NAX + ObjC++/C++/NEON inference engine for **DeepSee
 
 ## Key Features
 - **Lossless Default & On-GPU `--turbo` Quantization:** Runs native checkpoint weights by default (FP8 E4M3 dense, MXFP4 MoE, BF16 LM head, and zero-syscall `mmap` Engram). Pass `--turbo` (`--quant-dense --moe-quant qh25 --swift-k 0.90`) to quantize on GPU at load time (`~40 s` cold load, `-94 GiB` RAM, zero extra disk files):
-  - **`QH4` (`4.50 bpw`) Dense + LM Head:** Hadamard-32 Lloyd-Max 4-bit quantization with variance-preserving unshrink scaling (`DSX_UNSHRINK=1.0`), fused Hadamard RMSNorm/HC kernels, and single-pass Metal 4.1 NAX prefill + wide-verify GEMMs.
-  - **`QH25` (`2.83 bpw` avg) Mixed-Precision MoE:** `QH2` (`2.50 bpw`) `w1`/`w3` with single-cacheline `half2` pair LUTs paired with variance-preserving `QH3` (`3.50 bpw`) `w2` (4-simdgroup Split-K decode). The 3-layer DSpark MTP drafter stays lossless MXFP4 to protect acceptance.
-  - **Anchor-Protected Swift Routing:** Anchor token `t == 0` always runs exact Top-6 routing (zero KV poisoning); singleton low-confidence draft tail experts (`u_cnt == 1`, `rk >= 3`) are pruned only on speculative draft positions.
+  - **`QH4` (`4.50 bpw`) Dense + LM Head:** Hadamard-32 Lloyd-Max 4-bit quantization with variance-preserving unshrink scaling (`DSX_UNSHRINK=1.0`), 640-thread fused Hadamard RMSNorm/HC kernels, inline H32 inside `qh4_wo_a_h32`, `csa2_pv_64x64_nax`, and `dspark_attn` (eliminating 120+ standalone `hadamard32` dispatches & GPU barriers/step), and single-pass Metal 4.1 NAX prefill + wide-verify GEMMs.
+  - **`QH25` (`2.83 bpw` avg) Mixed-Precision MoE:** Fused-H32 `QH2` (`2.50 bpw`) `w1`/`w3` (`qh2_moe_w13_h32_dedup` / `m1`) with single-cacheline `half2` pair LUTs paired with variance-preserving `QH3` (`3.50 bpw`) `w2` (4-simdgroup Split-K decode). The 3-layer DSpark MTP drafter stays lossless MXFP4 to protect acceptance.
+  - **Anchor-Protected Routing & Indexer Reuse:** Anchor token `t == 0` always runs exact Top-6 routing and exact sparse indexing (zero KV poisoning); `--turbo` prunes low-confidence singleton draft tail experts (`--swift-k 0.90`, or optional score-gated SafeHighK `--safe-draft-k 204`) and reuses anchor top-512 indices across draft verify slots at `comp_len > 512` (while skipping indexer Q/weight projections entirely when `comp_len <= 512`).
 - **Lossless Speculative Decoding at Any Temperature (`T = 0` and `T > 0`):**
   - **DSpark 3-Layer MTP + Tree:** Per-position calibrated expected-tok/s optimizer with 73,728-token shortlist and 1-level speculative tree.
   - **Coupled Hashed Gumbel-Max + Tree (`T > 0, top_p = 1.0`):** Fused on-GPU Gumbel-Max inside the `QH4` LM head + 1-level Gumbel-Max speculative tree (`markov_add_gumbel_top3_tg`) matching DeepSeek's default `T=1.0, top_p=1.0` sampling with zero quality loss.
@@ -20,13 +20,14 @@ Bare-metal Rust + Metal 4.1 NAX + ObjC++/C++/NEON inference engine for **DeepSee
 
 | Workload | Throughput | Details |
 |---|---:|---|
-| **Cold Prefill (2K / 16K CED)** | **`2,839` / `3,528 tok/s`** | `698 ms` @ 2K, `4.44 s` @ 16K |
+| **Cold Prefill (2K / 16K CED)** | **`2,864` / `3,528 tok/s`** | `691 ms` @ 2K (`+10.2%`), `4.44 s` @ 16K |
 | **Warm Prefix Cache TTFT (2K / 16K)** | **`59.5` / `61.0 ms`** | `+12` new tokens on cached prefix |
-| **Direct Coding (`T=0.0`, DSpark)** | **`150.7 tok/s`** | `4.06 tok/step` (`256 tok`) |
-| **Reasoning (`T=0.0`, DSpark + Tree)** | **`128.6 tok/s`** | `3.24 tok/step` (`256 tok`) |
-| **Stochastic Coding (`T=1.0, top_p=1.0`, Fused Gumbel-Max + Tree)** | **`146.4–148.5 tok/s`** | `3.82–4.27 tok/step` (`256 tok`, lossless) |
-| **Stochastic Coding (`T=0.6, top_p=0.95`, Leviathan)** | **`109.4 tok/s`** | `2.53 tok/step` (`256 tok`, lossless) |
-| **File Edit (`T=0.0` / `T=1.0`, `M<=128` BurstEdit)** | **`402.1` / `401.9 tok/s`** | `68.27 tok/step` (`94.9%` acc, `1024 tok`) |
+| **Serial `M=1` Decode (Coding / 2K ctx)** | **`76.5` / `67.7 tok/s`** | `13.07 ms/tok` coding, `14.77 ms/tok` @ 2K |
+| **Direct Coding (`T=0.0`, DSpark)** | **`140.9–151.5 tok/s`** | `3.56–4.27 tok/step` (`256 tok`) |
+| **Reasoning (`T=0.0`, DSpark + Tree)** | **`121.5–128.6 tok/s`** | `2.94–3.24 tok/step` (`256 tok`) |
+| **Stochastic Coding (`T=1.0, top_p=1.0`, Fused Gumbel-Max + Tree)** | **`145.1–153.8 tok/s`** | `4.00–4.13 tok/step` (`153.8` w/ `--safe-draft-k 204`) |
+| **Stochastic Coding (`T=0.6, top_p=0.95`, Leviathan)** | **`118.9–128.5 tok/s`** | `2.72–3.12 tok/step` (`128.5` w/ `--safe-draft-k 204`) |
+| **File Edit (`T=0.0` / `T=1.0`, `M<=128` BurstEdit)** | **`401.5` / `401.3 tok/s`** | `68.27 tok/step` (`94.9%` acc, `1024 tok`) |
 | **Vision Encode (32L BF16 ViT + 3×3 Aligner, NAX FlashAttn)** | **`75.8 ms` / `199.7 ms`** | `728×420` (`192` tok) / `1582×1036` (`977` tok) |
 | **Exact Parity (`--quant-dense --moe-quant qh25`)** | **`128 / 128` bit-exact** | `verify` serial `M=1` vs DSpark |
 | **Memory Footprint (`--turbo`, 64K / 1M ctx)** | **`194 GiB` / `~205 GiB`** | vs `288 GiB` lossless (`-94 GiB`) |

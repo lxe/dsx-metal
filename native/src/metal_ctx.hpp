@@ -87,6 +87,7 @@ namespace dsx {
     X(indexer_topk_pass1) \
     X(indexer_topk_pass2) \
     X(indexer_select_topk_fast) \
+    X(indexer_broadcast_anchor_topk) \
     X(csa2_sparse_attn_decode) \
     X(csa2_qk_64x64_nax) \
     X(csa2_softmax_64) \
@@ -115,6 +116,9 @@ namespace dsx {
     X(qh4_wo_a_m1) X(qh4_wo_a_m2) X(qh4_wo_a_m3) X(qh4_wo_a_m4) \
     X(qh4_wo_a_m5) X(qh4_wo_a_m6) X(qh4_wo_a_m7) X(qh4_wo_a_m8) \
     X(qh4_wo_a_m9) X(qh4_wo_a_m10) X(qh4_wo_a_m11) X(qh4_wo_a_m12) \
+    X(qh4_wo_a_h32_m1) X(qh4_wo_a_h32_m2) X(qh4_wo_a_h32_m3) X(qh4_wo_a_h32_m4) \
+    X(qh4_wo_a_h32_m5) X(qh4_wo_a_h32_m6) X(qh4_wo_a_h32_m7) X(qh4_wo_a_h32_m8) \
+    X(qh4_wo_a_h32_m9) X(qh4_wo_a_h32_m10) X(qh4_wo_a_h32_m11) X(qh4_wo_a_h32_m12) \
     X(qh4_shared_w13_m1) X(qh4_shared_w13_m2) X(qh4_shared_w13_m3) X(qh4_shared_w13_m4) \
     X(qh4_shared_w13_m5) X(qh4_shared_w13_m6) X(qh4_shared_w13_m7) X(qh4_shared_w13_m8) \
     X(qh4_shared_w13_m9) X(qh4_shared_w13_m10) X(qh4_shared_w13_m11) X(qh4_shared_w13_m12) \
@@ -134,9 +138,11 @@ namespace dsx {
     X(quantize_mxfp4_to_qh2) \
     X(quantize_mxfp4_to_qh3) \
     X(qh2_moe_w13_swiglu_m1) \
+    X(qh2_moe_w13_swiglu_h32_m1) \
     X(qh2_moe_w2_reduce_add_shared_m1) \
     X(qh3_moe_w2_reduce_add_shared_m1) \
     X(qh2_moe_w13_dedup) \
+    X(qh2_moe_w13_h32_dedup) \
     X(qh2_moe_w2_dedup) \
     X(qh3_moe_w2_dedup) \
     X(qh2_grouped_w13_swiglu_nax_32) \
