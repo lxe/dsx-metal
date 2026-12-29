@@ -2,10 +2,13 @@
 //! on Apple M5 Ultra (512 GiB Unified Memory).
 
 mod burst;
+mod dsml_drafter;
 mod engram;
 mod ffi;
 mod generate;
+mod loop_guard;
 mod server;
+mod unbound;
 mod vision;
 mod webui;
 
@@ -22,7 +25,7 @@ use tokenizers::Tokenizer;
 
 use crate::engram::build_engram_tables;
 use crate::ffi::DsxEngine;
-use crate::generate::{EOS_TOKEN_ID, GenParams, run_generation};
+use crate::generate::{EOS_TOKEN_ID, GenParams, run_generation, run_generation_with_ready};
 use crate::server::{ServerState, build_encoding};
 
 #[derive(Parser, Debug)]
@@ -78,6 +81,22 @@ struct Cli {
     /// Disable wide M<=128 Burst Speculative Editing (enabled by default)
     #[arg(long, default_value_t = false)]
     no_burst_edit: bool,
+
+    /// Optional 0.59 MiB Runtime Unbound SVD safetensors sidecar (e.g. 002_unbound_svd_v1.safetensors)
+    #[arg(long)]
+    unbound: Option<PathBuf>,
+
+    /// Multiplier for the Runtime Unbound projection when enabled (default: 1.0)
+    #[arg(long, default_value_t = 1.0)]
+    unbound_scale: f32,
+
+    /// Zero-RAM model alias exposing Unbound mode in /v1/models & WebUI router mode (default: <model>-Uncensored; 'none' enables Unbound by default on primary model)
+    #[arg(long)]
+    unbound_alias: Option<String>,
+
+    /// Disable zero-overhead <think> & post-</think> loop breaker (Dsv41LoopGuard)
+    #[arg(long, default_value_t = false)]
+    no_loop_guard: bool,
 
     #[command(subcommand)]
     cmd: Command,
@@ -206,11 +225,39 @@ async fn main() {
     )
     .expect("initialize DsxEngine");
 
+    if let Some(ref unbound_path) = cli.unbound {
+        unbound::load_unbound_sidecar(&mut engine, unbound_path)
+            .expect("load Runtime Unbound SVD sidecar");
+    }
+
     match cli.cmd {
         Command::Serve { host, port, model_name, webui_dir } => {
             let encoding = build_encoding(&tok);
             let webui_dir = webui_dir.filter(|p| p.is_dir());
             let has_vision = engine.has_vision();
+            let has_unbound = engine.has_unbound();
+            let unbound_alias = if has_unbound {
+                match cli.unbound_alias.as_deref().map(str::trim) {
+                    Some(s) if s.eq_ignore_ascii_case("none") || s.is_empty() => None,
+                    Some(s) => Some(s.to_string()),
+                    None => Some(format!("{model_name}-Uncensored")),
+                }
+            } else {
+                None
+            };
+            if has_unbound {
+                if let Some(ref ua) = unbound_alias {
+                    eprintln!(
+                        "[server] Runtime Unbound Switch ready (scale={:.2}): stock='{}' (0.000% drift) | uncensored='{}' (or header x-dsx-unbound: on)",
+                        cli.unbound_scale, model_name, ua
+                    );
+                } else {
+                    eprintln!(
+                        "[server] Runtime Unbound Switch active by default on '{}' (scale={:.2}; disable per request with x-dsx-unbound: off)",
+                        model_name, cli.unbound_scale
+                    );
+                }
+            }
             let state = Arc::new(ServerState {
                 engine: Mutex::new(engine),
                 tokenizer: Arc::new(tok),
@@ -218,6 +265,10 @@ async fn main() {
                 model_name,
                 ctx_limit: cli.ctx,
                 has_vision,
+                has_unbound,
+                unbound_scale: cli.unbound_scale,
+                unbound_alias,
+                default_loop_guard: !cli.no_loop_guard,
                 default_dspark: !cli.no_dspark,
                 default_ced: !cli.no_ced,
                 default_burst_edit: !cli.no_burst_edit,
@@ -240,11 +291,14 @@ async fn main() {
                 burst_edit: !cli.no_burst_edit,
                 use_prefix_cache: false,
                 ced_prefill: !cli.no_ced,
+                unbound_alpha: if engine.has_unbound() { cli.unbound_scale } else { 0.0 },
+                loop_guard: !cli.no_loop_guard,
+                started_in_thinking: !no_think,
                 ..Default::default()
             };
             let mut emitted: Vec<u32> = Vec::new();
             let mut printed_bytes = 0usize;
-            let (_ids, stats) = run_generation(&mut engine, &prompt_ids, &params, |t| {
+            let (_ids, stats) = run_generation_with_ready(&mut engine, &prompt_ids, &params, Some(&tok), |_| {}, |t| {
                 if t == EOS_TOKEN_ID {
                     return false;
                 }

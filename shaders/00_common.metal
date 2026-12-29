@@ -36,6 +36,7 @@ struct AttnParams {
 };
 struct EngramParams { uint M, D, hc; float eps, clamp_val; };
 struct CompR2Params { uint M, D, start_pos; float eps; };
+struct UnboundParams { uint M, D, hc, k; float alpha; };
 struct IndexerParams {
     uint M, H, D, comp_len, ratio, topk;
     uint start_pos, offset, is_prefill, use_cand;
@@ -751,5 +752,71 @@ kernel void logits_sample_gumbel_minp(
             if (sv[j] > fv || (sv[j] == fv && si[j] < fi)) { fv = sv[j]; fi = si[j]; }
         }
         out_id[m] = fi;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Rank-K Orthogonal Residual Subspace Projection (Runtime Unbound Switch)
+// Operates in-place on Hyper-Connection stream h[M, hc=4, D=5120] BF16:
+//   h[m, c] <- h[m, c] - alpha * sum_{j=0}^{k-1} dot(U[j], h[m, c]) * U[j]
+// Grid: (hc, M, 1), TG: (256, 1, 1) — each thread owns 5x bfloat4 (= 20 elems).
+// ----------------------------------------------------------------------------
+kernel void unbound_project_hc(
+    device bfloat*       h [[buffer(0)]],
+    device const float*  U [[buffer(1)]],
+    constant UnboundParams& P [[buffer(2)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tg [[threadgroup_position_in_grid]]
+) {
+    const uint c = tg.x;
+    const uint m = tg.y;
+    if (c >= P.hc || m >= P.M || P.k == 0u || P.alpha <= 0.0f) return;
+
+    const uint D = P.D; // 5120 = 256 * 4 * 5
+    device bfloat* hrow = h + (ulong(m) * P.hc + c) * D;
+
+    float4 hv[5];
+    #pragma unroll
+    for (uint it = 0u; it < 5u; ++it) {
+        uint d = (it * 256u + tid) * 4u;
+        hv[it] = float4(*reinterpret_cast<device const bfloat4*>(hrow + d));
+    }
+
+    threadgroup float sh_sg[8];
+    threadgroup float sh_dot[8];
+    const uint sg = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint k = min(P.k, 8u);
+
+    for (uint j = 0u; j < k; ++j) {
+        device const float* urow = U + ulong(j) * D;
+        float acc = 0.0f;
+        #pragma unroll
+        for (uint it = 0u; it < 5u; ++it) {
+            uint d = (it * 256u + tid) * 4u;
+            float4 uv = *reinterpret_cast<device const float4*>(urow + d);
+            acc += dot(uv, hv[it]);
+        }
+        float s = simd_sum(acc);
+        if (lane == 0u) sh_sg[sg] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float v = (lane < 8u) ? sh_sg[lane] : 0.0f;
+            float tot = simd_sum(v);
+            if (lane == 0u) sh_dot[j] = tot * P.alpha;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    #pragma unroll
+    for (uint it = 0u; it < 5u; ++it) {
+        uint d = (it * 256u + tid) * 4u;
+        float4 sub = float4(0.0f);
+        for (uint j = 0u; j < k; ++j) {
+            device const float* urow = U + ulong(j) * D;
+            float4 uv = *reinterpret_cast<device const float4*>(urow + d);
+            sub = fma(float4(sh_dot[j]), uv, sub);
+        }
+        *reinterpret_cast<device bfloat4*>(hrow + d) = bfloat4(hv[it] - sub);
     }
 }

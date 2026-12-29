@@ -156,7 +156,8 @@ namespace dsx {
     X(vit_swiglu) \
     X(vit_unfold3) \
     X(vit_gelu_bias) \
-    X(embed_override_expand_hc)
+    X(embed_override_expand_hc) \
+    X(unbound_project_hc)
 
 enum PsoId : uint32_t {
 #define X(name) PSO_##name,
@@ -374,6 +375,13 @@ public:
         [cb commit];
         [cb waitUntilCompleted];
         return dst;
+    }
+
+    void pin_allocation(id<MTLBuffer> b) {
+        if (res_set && b) {
+            [res_set addAllocation:b];
+            [res_set commit];
+        }
     }
 
     void commit_residency() {

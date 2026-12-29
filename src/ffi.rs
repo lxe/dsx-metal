@@ -148,6 +148,15 @@ unsafe extern "C" {
         n_img_rows: u32,
         m: u32,
     );
+    fn dsx_set_unbound_layer(
+        eng: *mut RawDsxEngine,
+        layer_id: i32,
+        u_f32: *const f32,
+        k: u32,
+        scale: f32,
+    ) -> c_int;
+    fn dsx_set_unbound_alpha(eng: *mut RawDsxEngine, alpha: f32);
+    fn dsx_has_unbound(eng: *const RawDsxEngine) -> bool;
 }
 
 pub struct DsxEngine {
@@ -236,6 +245,25 @@ impl DsxEngine {
 
     pub fn has_vision(&self) -> bool {
         unsafe { dsx_has_vision(self.raw) }
+    }
+
+    pub fn has_unbound(&self) -> bool {
+        unsafe { dsx_has_unbound(self.raw) }
+    }
+
+    pub fn set_unbound_layer(&mut self, layer_id: i32, u_f32: &[f32], k: u32, scale: f32) -> Result<(), String> {
+        if u_f32.len() != (k as usize) * 5120 {
+            return Err(format!("invalid unbound U len {} for k={k}", u_f32.len()));
+        }
+        let rc = unsafe { dsx_set_unbound_layer(self.raw, layer_id, u_f32.as_ptr(), k, scale) };
+        if rc != 0 {
+            return Err(format!("dsx_set_unbound_layer failed for layer {layer_id} (rc={rc})"));
+        }
+        Ok(())
+    }
+
+    pub fn set_unbound_alpha(&mut self, alpha: f32) {
+        unsafe { dsx_set_unbound_alpha(self.raw, alpha) }
     }
 
     pub fn encode_image(

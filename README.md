@@ -11,7 +11,10 @@ Bare-metal Rust + Metal 4.1 NAX + ObjC++/C++/NEON inference engine for **DeepSee
   - **DSpark 3-Layer MTP + Tree:** Per-position calibrated expected-tok/s optimizer with 73,728-token shortlist and 1-level speculative tree.
   - **Coupled Hashed Gumbel-Max + Tree (`T > 0, top_p = 1.0`):** Fused on-GPU Gumbel-Max inside the `QH4` LM head + 1-level Gumbel-Max speculative tree (`markov_add_gumbel_top3_tg`) matching DeepSeek's default `T=1.0, top_p=1.0` sampling with zero quality loss.
   - **NEON Leviathan Verification (`T > 0, top_p < 1.0`):** Exact rejection sampling for arbitrary `temperature` and `top_p`.
-  - **Wide `M <= 128` BurstEdit:** Suffix-array + warm-cursor + shadow-view speculative file editing (including OpenAI `prediction` buffers) backed by a 256-slot non-clobbering SWA KV ring buffer (`400+ tok/s` at both `T=0.0` and `T=1.0`).
+  - **Wide `M <= 128` BurstEdit & DSML Tool-Call Trie:** Suffix-array + warm-cursor + shadow-view speculative file editing (including OpenAI `prediction` buffers, `400+ tok/s`) plus zero-GPU-cost deterministic `DsmlTrieDrafter` compiled per request from OpenAI/Anthropic `tools` schemas (lossless GPU verification, `KL = 0`, `~6.8+ tok/step` on multi-tool calls).
+- **Zero-RAM Runtime Unbound (Uncensored) Switch & `<think>` Loop Guard:**
+  - **Runtime Unbound (`--unbound <002_unbound_svd_v1.safetensors>`):** Loads a `600 KiB` rank-3 Capability-Protected Nullspace SVD sidecar on even layers `L14..L32` with `0.000%` drift / `0 ms` overhead when OFF, isolated per-mode KV prefix snapshots, and instant per-request toggling via the zero-RAM `DeepSeek-V4.1-Flash-1214-Uncensored` model alias (WebUI router mode), JSON (`"uncensored": true` / `"unbound_alpha": 1.0`), or header (`x-dsx-unbound: on` / `x-nefon-unbound: on`).
+  - **Zero-Overhead `Dsv41LoopGuard` (default ON, `--no-loop-guard` to disable):** Breaks `<think>` rolling 8-gram cycles, repeated clauses, and hesitation spirals cleanly (`ForceCloseThink` with exact KV rollback/advance) and terminates contiguous post-`</think>` tail loops (`ForceStop`).
 - **Native Metal 4.1 Multimodal Vision (`--turbo` & lossless):** Automatically loads the checkpoint's 32-layer BF16 ViT + 3×3 Aligner (`0.24 s` load, `+0.92 GiB` RAM) with Pillow-exact bicubic preprocessing, 2D RoPE + Zero-SMEM-KV Metal 4.1 NAX `64×64` FlashAttention (`75.8 ms` @ 192 tok, `199.7 ms` @ 977 tok full-res), `bias_vl` MoE routing, Engram image-gate masking, and image-keyed prefix KV + vision embedding caching.
 - **Multi-Turn CED Prefill & Prefix Caching:** Encoder-only + tail-128 decoder prefill works on both cold prompts and multi-turn cached follow-ups (`>256` new tokens), paired with zero-syscall radix-sorted `mmap` Engram lookups and automatic prefix KV snapshots.
 - **OpenAI + Anthropic API & Embedded WebUI:** Serves `/v1/chat/completions` (SSE + images + parallel tool calls + `timings`), `/v1/responses`, `/v1/messages`, `/v1/models`, `/health`, `/props`, `/slots`, and the embedded llama.cpp WebUI at `/` (override with `--webui-dir <DIR>`).
@@ -38,6 +41,11 @@ cargo build --release
 
 # Recommended high-throughput mode with 1M context (~205 GiB RAM, WebUI at http://localhost:8080/):
 ./target/release/dsx-metal --ctx 1048576 --turbo serve --host 0.0.0.0 --port 8080
+
+# With 0.59 MiB Runtime Unbound Switch (exposes both stock + -Uncensored in WebUI & /v1/models):
+./target/release/dsx-metal --ctx 1048576 --turbo \
+  --unbound /Users/lxe/models/dsv41-sidecars/002_unbound_svd_v1.safetensors \
+  serve --host 0.0.0.0 --port 8080
 
 # Lossless checkpoint mode (~288 GiB RAM at 64K ctx):
 ./target/release/dsx-metal --ctx 65536 serve --host 0.0.0.0 --port 8080

@@ -135,6 +135,12 @@ void dsx_set_chunk_vision(
     uint32_t M
 );
 
+// Runtime Unbound (Uncensored) Rank-K Orthogonal Residual Subspace Projection
+// (bit-exact 0% drift when alpha == 0.0; isolated KV prefix snapshots per mode)
+int  dsx_set_unbound_layer(DsxEngine* eng, int32_t layer_id, const float* u_f32, uint32_t k, float scale);
+void dsx_set_unbound_alpha(DsxEngine* eng, float alpha);
+bool dsx_has_unbound(const DsxEngine* eng);
+
 #ifdef __cplusplus
 }
 #endif

@@ -5,10 +5,11 @@
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use rust_embed::RustEmbed;
+use serde::Deserialize;
 use serde_json::json;
 
 use crate::server::ServerState;
@@ -116,11 +117,27 @@ fn mime_for(name: &str) -> &'static str {
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct PropsQuery {
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
 /// llama.cpp `/props` endpoint consumed by the WebUI for model name, context, and defaults.
-pub async fn props(State(state): State<Arc<ServerState>>) -> Response {
+/// Supports router mode automatically when `--unbound` exposes the zero-RAM Uncensored alias.
+pub async fn props(
+    State(state): State<Arc<ServerState>>,
+    Query(q): Query<PropsQuery>,
+) -> Response {
     let is_processing = {
         let t = state.telemetry.lock().unwrap();
         !t.state.is_empty() && t.state != "idle"
+    };
+    let req_model = q.model.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let is_router_root = state.has_unbound && state.unbound_alias.is_some() && req_model.is_none();
+    let alias = match (req_model, state.unbound_alias.as_deref()) {
+        (Some(m), Some(ua)) if m.eq_ignore_ascii_case(ua) || m.to_ascii_lowercase().contains("uncensored") || m.to_ascii_lowercase().contains("unbound") => ua,
+        _ => state.model_name.as_str(),
     };
     axum::Json(json!({
         "default_generation_settings": {
@@ -149,9 +166,9 @@ pub async fn props(State(state): State<Arc<ServerState>>) -> Response {
             "prompt": ""
         },
         "total_slots": 1,
-        "model_path": state.model_name,
-        "model_alias": state.model_name,
-        "role": "model",
+        "model_path": alias,
+        "model_alias": alias,
+        "role": if is_router_root { "router" } else { "model" },
         "modalities": { "vision": state.has_vision, "audio": false, "video": false },
         "chat_template": "{% if enable_thinking %}{% endif %}",
         "bos_token": "<｜begin▁of▁sentence｜>",
@@ -162,6 +179,43 @@ pub async fn props(State(state): State<Arc<ServerState>>) -> Response {
         }
     }))
     .into_response()
+}
+
+pub async fn models_load() -> Response {
+    axum::Json(json!({ "success": true })).into_response()
+}
+
+pub async fn models_unload() -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        axum::Json(json!({ "error": { "message": "resident models remain loaded in dsx-metal" } })),
+    )
+        .into_response()
+}
+
+pub async fn models_sse() -> Response {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::convert::Infallible>>(8);
+    tokio::spawn(async move {
+        let _ = tx
+            .send(Ok(axum::body::Bytes::from_static(b": dsx-router-ready\n\n")))
+            .await;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            if tx
+                .send(Ok(axum::body::Bytes::from_static(b": keepalive\n\n")))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+    let mut res = axum::body::Body::from_stream(stream).into_response();
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    res
 }
 
 pub async fn no_tools() -> Response {

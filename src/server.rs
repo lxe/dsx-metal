@@ -31,8 +31,10 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use crate::burst::{json_escape_shadow, prefix_lines_shadow};
+use crate::dsml_drafter::DsmlTrieDrafter;
 use crate::ffi::DsxEngine;
 use crate::generate::{EOS_TOKEN_ID, GenParams, run_generation_with_ready};
+use crate::loop_guard::{THINK_END_TOKEN_ID, THINK_START_TOKEN_ID, ToolLoopState};
 use crate::vision::{
     EncodedImageSpan, IMAGE_TOKEN_ID, decode_image_source, expand_prompt_images,
 };
@@ -59,6 +61,10 @@ pub struct ServerState {
     pub model_name: String,
     pub ctx_limit: u32,
     pub has_vision: bool,
+    pub has_unbound: bool,
+    pub unbound_scale: f32,
+    pub unbound_alias: Option<String>,
+    pub default_loop_guard: bool,
     pub default_dspark: bool,
     pub default_ced: bool,
     pub default_burst_edit: bool,
@@ -67,12 +73,19 @@ pub struct ServerState {
     pub vision_cache: Mutex<VecDeque<(u64, Vec<u16>)>>,
 }
 
-fn conversion_options(model_name: &str) -> ConversionOptions {
-    ConversionOptions::default()
+fn conversion_options(model_name: &str, unbound_alias: Option<&str>) -> ConversionOptions {
+    let mut opts = ConversionOptions::default()
         .with_model_alias("deepseek-flash", ModelVersion::DeepseekV41Flash)
         .with_model_alias("DeepSeek-V4.1-Flash", ModelVersion::DeepseekV41Flash)
         .with_model_alias("DeepSeek-V4.1-Flash-1214", ModelVersion::DeepseekV41Flash)
-        .with_model_alias(model_name, ModelVersion::DeepseekV41Flash)
+        .with_model_alias("DeepSeek-V4.1-Flash-1214-Uncensored", ModelVersion::DeepseekV41Flash)
+        .with_model_alias("DeepSeek-V4.1-Flash-Uncensored", ModelVersion::DeepseekV41Flash)
+        .with_model_alias("deepseek-v4.1-flash-unbound", ModelVersion::DeepseekV41Flash)
+        .with_model_alias(model_name, ModelVersion::DeepseekV41Flash);
+    if let Some(ua) = unbound_alias {
+        opts = opts.with_model_alias(ua, ModelVersion::DeepseekV41Flash);
+    }
+    opts
 }
 
 fn gen_request_id() -> String {
@@ -94,6 +107,9 @@ pub async fn serve(state: Arc<ServerState>, host: &str, port: u16) -> Result<(),
         .route("/health", get(handle_health))
         .route("/props", get(crate::webui::props))
         .route("/slots", get(handle_slots))
+        .route("/models/load", post(crate::webui::models_load))
+        .route("/models/unload", post(crate::webui::models_unload))
+        .route("/models/sse", get(crate::webui::models_sse))
         .route("/tools", get(crate::webui::no_tools).post(crate::webui::no_tools))
         .route("/v1/tools", get(crate::webui::no_tools))
         .route("/v1/streams", get(crate::webui::no_streams))
@@ -123,6 +139,9 @@ async fn handle_health(State(state): State<Arc<ServerState>>) -> impl IntoRespon
         "engine": "dsx-metal",
         "model": state.model_name,
         "vision": state.has_vision,
+        "unbound": state.has_unbound,
+        "unbound_alias": state.unbound_alias,
+        "loop_guard": state.default_loop_guard,
         "backend": "Apple M5 Ultra Metal 4.1 NAX"
     }))
 }
@@ -156,48 +175,101 @@ async fn handle_models(State(state): State<Arc<ServerState>>) -> impl IntoRespon
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let mut data = vec![json!({
+        "id": state.model_name,
+        "object": "model",
+        "created": created,
+        "owned_by": "dsx-metal",
+        "status": { "value": "loaded" },
+        "capabilities": {
+            "vision": state.has_vision,
+            "unbound": state.has_unbound && state.unbound_alias.is_none()
+        }
+    })];
+    if state.has_unbound {
+        if let Some(ref ua) = state.unbound_alias {
+            data.push(json!({
+                "id": ua,
+                "object": "model",
+                "created": created,
+                "owned_by": "dsx-metal",
+                "status": { "value": "loaded" },
+                "capabilities": {
+                    "vision": state.has_vision,
+                    "unbound": true
+                }
+            }));
+        }
+    } else if state.model_name != "DeepSeek-V4.1-Flash" {
+        data.push(json!({
+            "id": "DeepSeek-V4.1-Flash",
+            "object": "model",
+            "created": created,
+            "owned_by": "dsx-metal",
+            "status": { "value": "loaded" }
+        }));
+    }
     Json(json!({
         "object": "list",
-        "data": [
-            {
-                "id": state.model_name,
-                "object": "model",
-                "created": created,
-                "owned_by": "dsx-metal"
-            },
-            {
-                "id": "DeepSeek-V4.1-Flash",
-                "object": "model",
-                "created": created,
-                "owned_by": "dsx-metal"
-            }
-        ]
+        "data": data
     }))
 }
 
 async fn handle_chat_completions(
     State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    dispatch_protocol::<ChatCompletionRequest>(state, &body, true).await
+    dispatch_protocol::<ChatCompletionRequest>(state, &headers, &body, true).await
 }
 
 async fn handle_responses(
     State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    dispatch_protocol::<ResponsesRequest>(state, &body, false).await
+    dispatch_protocol::<ResponsesRequest>(state, &headers, &body, false).await
 }
 
 async fn handle_messages(
     State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    dispatch_protocol::<MessagesRequest>(state, &body, false).await
+    dispatch_protocol::<MessagesRequest>(state, &headers, &body, false).await
+}
+
+fn parse_bool_flag(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_json_unbound(v: &serde_json::Value) -> Option<(bool, Option<f32>)> {
+    if let Some(b) = v.as_bool() {
+        return Some((b, None));
+    }
+    if let Some(f) = v.as_f64() {
+        let a = (f as f32).clamp(0.0, 2.5);
+        return Some((a > 0.0, Some(a)));
+    }
+    if let Some(s) = v.as_str() {
+        if let Some(b) = parse_bool_flag(s) {
+            return Some((b, None));
+        }
+        if let Ok(f) = s.trim().parse::<f32>() {
+            let a = f.clamp(0.0, 2.5);
+            return Some((a > 0.0, Some(a)));
+        }
+    }
+    None
 }
 
 async fn dispatch_protocol<T>(
     state: Arc<ServerState>,
+    headers: &HeaderMap,
     body: &[u8],
     emit_llama_timings: bool,
 ) -> Response
@@ -273,14 +345,120 @@ where
     } else {
         String::new()
     };
+    // Extract per-request Runtime Unbound Switch, LoopGuard, DSML tools trie, and ToolLoopState
+    let req_model_raw = body_val
+        .as_ref()
+        .and_then(|v| v.get("model").and_then(|m| m.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let model_requests_unbound = req_model_raw.as_deref().is_some_and(|m| {
+        state
+            .unbound_alias
+            .as_deref()
+            .is_some_and(|ua| m.eq_ignore_ascii_case(ua))
+            || m.to_ascii_lowercase().contains("uncensored")
+            || m.to_ascii_lowercase().contains("unbound")
+    });
+    let header_unbound: Option<(bool, Option<f32>)> = headers
+        .get("x-dsx-unbound")
+        .or_else(|| headers.get("x-nefon-unbound"))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| {
+            if let Some(b) = parse_bool_flag(s) {
+                Some((b, None))
+            } else if let Ok(f) = s.trim().parse::<f32>() {
+                let a = f.clamp(0.0, 2.5);
+                Some((a > 0.0, Some(a)))
+            } else {
+                None
+            }
+        });
+    let body_unbound = body_val
+        .as_ref()
+        .and_then(|v| {
+            v.get("unbound_alpha")
+                .or_else(|| v.get("unbound"))
+                .or_else(|| v.get("uncensored"))
+        })
+        .and_then(parse_json_unbound);
+    let default_unbound_on = state.has_unbound && state.unbound_alias.is_none();
+    let (want_unbound, custom_alpha) = if !state.has_unbound {
+        (false, None)
+    } else if let Some((b, a)) = header_unbound {
+        (b, a)
+    } else if let Some((b, a)) = body_unbound {
+        (b, a)
+    } else if model_requests_unbound {
+        (true, None)
+    } else {
+        (default_unbound_on, None)
+    };
+    let unbound_alpha: f32 = if want_unbound {
+        custom_alpha.unwrap_or(state.unbound_scale)
+    } else {
+        0.0
+    };
+    let response_model = if want_unbound {
+        if let Some(ref ua) = state.unbound_alias {
+            if model_requests_unbound {
+                ua.clone()
+            } else {
+                state.model_name.clone()
+            }
+        } else {
+            state.model_name.clone()
+        }
+    } else {
+        state.model_name.clone()
+    };
+
+    let caller_loop_guard: bool = body_val
+        .as_ref()
+        .and_then(|v| v.get("loop_guard").and_then(|b| b.as_bool()))
+        .unwrap_or(state.default_loop_guard);
+
+    let dsml_drafter: Option<DsmlTrieDrafter> = body_val
+        .as_ref()
+        .and_then(|v| v.get("tools").and_then(|t| t.as_array()))
+        .filter(|arr| !arr.is_empty())
+        .and_then(|tools| {
+            let tok = Arc::clone(&state.tokenizer);
+            let d = DsmlTrieDrafter::compile(tools, move |s| {
+                tok.encode(s, false)
+                    .map(|e| e.get_ids().iter().map(|&x| x as i32).collect())
+                    .unwrap_or_default()
+            });
+            d.enabled().then_some(d)
+        });
+
+    if let Some(msgs) = body_val
+        .as_ref()
+        .and_then(|v| v.get("messages").and_then(|m| m.as_array()))
+    {
+        let tls = ToolLoopState::analyze_messages(msgs);
+        if !tls.blocked_sigs.is_empty() {
+            eprintln!(
+                "[loop_guard] detected {} repeated trailing read-only tool signature(s) across {} calls",
+                tls.blocked_sigs.len(),
+                tls.trailing_readonly_calls
+            );
+        }
+    }
+
     if let Some(obj) = body_val.as_mut().and_then(|v| v.as_object_mut()) {
+        // Strip dsx-metal extension fields before strict protocol deserialization
+        obj.remove("unbound_alpha");
+        obj.remove("unbound");
+        obj.remove("uncensored");
+        obj.remove("loop_guard");
         // llama.cpp WebUI (single-model mode) omits `model` on /v1/chat/completions
         let model_missing = match obj.get("model") {
             None | Some(serde_json::Value::Null) => true,
             Some(serde_json::Value::String(s)) => s.trim().is_empty(),
             _ => false,
         };
-        if model_missing {
+        if model_missing || model_requests_unbound {
             obj.insert("model".into(), serde_json::json!(state.model_name));
         }
         if emit_llama_timings {
@@ -326,10 +504,11 @@ where
             Err(e) => return error_response(ConversionError::bad_request(format!("Invalid JSON: {e}"))),
         },
     };
-    let req: ConversationRequest = match raw_req.convert(conversion_options(&state.model_name)) {
-        Ok(r) => r,
-        Err(e) => return error_response(e),
-    };
+    let req: ConversationRequest =
+        match raw_req.convert(conversion_options(&state.model_name, state.unbound_alias.as_deref())) {
+            Ok(r) => r,
+            Err(e) => return error_response(e),
+        };
 
     let rendered = state.encoding.render_conversation(&req.conversation);
     if !rendered.image_sources.is_empty() && !state.has_vision {
@@ -421,9 +600,23 @@ where
     }
 
     let req_id = gen_request_id();
-    let model = state.model_name.clone();
+    let model = response_model;
     let generator = T::chunk_generator(&req, req_id.clone(), model.clone());
     let processor = StreamProcessor::new(generator, req.parsing_options);
+
+    // Detect if the prompt template ended inside an open `<think>` block (no closing `</think>` after it).
+    let started_in_thinking = {
+        let tail_start = prompt_ids.len().saturating_sub(8);
+        let mut in_think = false;
+        for &tid in &prompt_ids[tail_start..] {
+            if tid == THINK_START_TOKEN_ID {
+                in_think = true;
+            } else if tid == THINK_END_TOKEN_ID {
+                in_think = false;
+            }
+        }
+        in_think
+    };
 
     let (tx, rx) = mpsc::unbounded_channel::<InferenceChunk>();
     let state_bg = Arc::clone(&state);
@@ -443,6 +636,10 @@ where
         prediction_esc,
         shadow_views,
         cache_keys,
+        unbound_alpha,
+        dsml_drafter,
+        loop_guard: caller_loop_guard,
+        started_in_thinking,
         ..Default::default()
     };
 
@@ -522,6 +719,7 @@ where
             &mut eng,
             &prompt_ids,
             &gen_params,
+            Some(state_bg.tokenizer.as_ref()),
             |cached| {
                 {
                     let mut tel = state_bg.telemetry.lock().unwrap();
@@ -625,7 +823,7 @@ where
             }
         }
 
-        let hit_eos = out_ids.last() == Some(&EOS_TOKEN_ID);
+        let hit_eos = out_ids.last() == Some(&EOS_TOKEN_ID) || stats.tail_loop_broken;
         let finish_reason = if hit_eos {
             InferenceFinishReason::Stop
         } else {
@@ -653,7 +851,7 @@ where
         }
         let _ = tx.send(InferenceChunk::Finish { finish_reason });
         eprintln!(
-            "[req {}] prompt={} (cached={}) {:.1}ms ({:.0} t/s) | gen={} {:.1}ms ({:.1} t/s, {:.2} tok/step, tree_alt={}, ngram={})",
+            "[req {}] prompt={} (cached={}) {:.1}ms ({:.0} t/s) | gen={} {:.1}ms ({:.1} t/s, {:.2} tok/step, tree_alt={}, ngram={}, dsml_trie={}, unbound={:.2}{}{})",
             req_id_bg,
             stats.prompt_tokens,
             stats.cached_tokens,
@@ -664,7 +862,11 @@ where
             stats.decode_tok_s(),
             stats.avg_tokens_per_step(),
             stats.tree_alt_hits,
-            stats.ngram_hits
+            stats.ngram_hits,
+            stats.dsml_trie_hits,
+            gen_params.unbound_alpha,
+            if stats.think_loop_broken { ", think_loop_broken=1" } else { "" },
+            if stats.tail_loop_broken { ", tail_loop_broken=1" } else { "" },
         );
     });
 

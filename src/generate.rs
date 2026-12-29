@@ -3,8 +3,12 @@
 
 use std::time::Instant;
 
+use tokenizers::Tokenizer;
+
 use crate::burst::{BurstDrafter, BurstSource};
+use crate::dsml_drafter::{DsmlDraftTracker, DsmlTrieDrafter};
 use crate::ffi::DsxEngine;
+use crate::loop_guard::{Dsv41LoopGuard, LoopAction, THINK_END_TOKEN_ID};
 use crate::vision::EncodedImageSpan;
 
 pub const EOS_TOKEN_ID: i32 = 1;
@@ -29,6 +33,10 @@ pub struct GenParams {
     pub shadow_views: Vec<Vec<i32>>,
     pub cache_keys: Vec<i32>,
     pub images: Vec<EncodedImageSpan>,
+    pub unbound_alpha: f32,
+    pub dsml_drafter: Option<DsmlTrieDrafter>,
+    pub loop_guard: bool,
+    pub started_in_thinking: bool,
 }
 
 impl Default for GenParams {
@@ -51,6 +59,10 @@ impl Default for GenParams {
             shadow_views: Vec::new(),
             cache_keys: Vec::new(),
             images: Vec::new(),
+            unbound_alpha: 0.0,
+            dsml_drafter: None,
+            loop_guard: true,
+            started_in_thinking: false,
         }
     }
 }
@@ -66,11 +78,14 @@ pub struct GenStats {
     pub draft_steps: u32,
     pub tree_alt_hits: u32,
     pub ngram_hits: u32,
+    pub dsml_trie_hits: u32,
     pub burst_steps: u32,
     pub burst_drafted: u32,
     pub burst_accepted: u32,
     pub draft_gpu_ms: f64,
     pub verify_gpu_ms: f64,
+    pub think_loop_broken: bool,
+    pub tail_loop_broken: bool,
 }
 
 impl GenStats {
@@ -138,13 +153,14 @@ pub fn run_generation<F>(
 where
     F: FnMut(i32) -> bool,
 {
-    run_generation_with_ready(eng, prompt_ids, params, |_| {}, on_token)
+    run_generation_with_ready(eng, prompt_ids, params, None, |_| {}, on_token)
 }
 
 pub fn run_generation_with_ready<R, F>(
     eng: &mut DsxEngine,
     prompt_ids: &[i32],
     params: &GenParams,
+    tokenizer: Option<&Tokenizer>,
     on_ready: R,
     mut on_token: F,
 ) -> (Vec<i32>, GenStats)
@@ -160,6 +176,10 @@ where
         on_ready(0);
         return (Vec::new(), stats);
     }
+
+    // Configure per-request Runtime Unbound Switch BEFORE prefix restore so KV snapshots
+    // isolate stock (alpha == 0.0) vs Unbound (alpha > 0.0) cleanly!
+    eng.set_unbound_alpha(params.unbound_alpha);
 
     let greedy = params.temperature <= 1e-4;
     let gpu_gumbel = !greedy && params.top_p >= 0.999;
@@ -311,14 +331,55 @@ where
     let mut history = Vec::with_capacity(prompt_ids.len() + params.max_tokens as usize);
     history.extend_from_slice(prompt_ids);
 
+    let mut loop_guard = Dsv41LoopGuard::new(
+        params.loop_guard,
+        params.started_in_thinking,
+        THINK_END_TOKEN_ID,
+    );
+    let mut dsml_tracker = DsmlDraftTracker::default();
+    let mut piece_dec = tokenizer.map(|t| t.decode_stream(false));
+    let mut observe_tok = |tok: i32,
+                           lg: &mut Dsv41LoopGuard,
+                           dt: &mut DsmlDraftTracker|
+     -> LoopAction {
+        let piece = if let Some(ds) = piece_dec.as_mut() {
+            match ds.step(tok as u32) {
+                Ok(Some(s)) => s,
+                Ok(None) => String::new(),
+                Err(_) => {
+                    if let Some(t) = tokenizer {
+                        *ds = t.decode_stream(false);
+                        t.decode(&[tok as u32], false).unwrap_or_default()
+                    } else {
+                        String::new()
+                    }
+                }
+            }
+        } else {
+            String::new()
+        };
+        if let Some(ref dd) = params.dsml_drafter {
+            dt.observe_piece(dd, &piece);
+        }
+        lg.observe(tok, &piece)
+    };
+
     let mut cur_tok = first_tok;
     let mut cur_pos = total_p;
 
     generated.push(cur_tok);
     history.push(cur_tok);
     stats.generated_tokens = 1;
-    if cur_tok == EOS_TOKEN_ID || !on_token(cur_tok) || stats.generated_tokens >= params.max_tokens {
+    let first_act = observe_tok(cur_tok, &mut loop_guard, &mut dsml_tracker);
+    if cur_tok == EOS_TOKEN_ID
+        || first_act == LoopAction::ForceStop
+        || !on_token(cur_tok)
+        || stats.generated_tokens >= params.max_tokens
+    {
+        stats.think_loop_broken = loop_guard.think_loop_triggered;
+        stats.tail_loop_broken = loop_guard.tail_loop_triggered;
         eng.set_gpu_sampler(0.0, 0.0, 0);
+        eng.set_unbound_alpha(0.0);
         return (generated, stats);
     }
 
@@ -378,8 +439,21 @@ where
             generated.push(cur_tok);
             history.push(cur_tok);
             stats.generated_tokens += 1;
-            if cur_tok == EOS_TOKEN_ID || !on_token(cur_tok) {
+            let act = observe_tok(cur_tok, &mut loop_guard, &mut dsml_tracker);
+            if cur_tok == EOS_TOKEN_ID || !on_token(cur_tok) || act == LoopAction::ForceStop {
                 break;
+            }
+            if act == LoopAction::ForceCloseThink && stats.generated_tokens < params.max_tokens {
+                // Feed cur_tok into KV, then pivot cleanly to `</think>`
+                let _ = eng.forward(&[cur_tok], cur_pos, false, false, true, 0, 0, 0, 0);
+                cur_pos += 1;
+                cur_tok = THINK_END_TOKEN_ID;
+                generated.push(cur_tok);
+                history.push(cur_tok);
+                stats.generated_tokens += 1;
+                if !on_token(cur_tok) {
+                    break;
+                }
             }
             continue;
         }
@@ -390,6 +464,7 @@ where
         verify_buf.push(cur_tok);
 
         let mut is_copy_draft = false;
+        let mut is_dsml_draft = false;
         let mut burst_meta: Option<(BurstSource, usize, usize)> = None;
         let mut normal_lk_meta: Option<(BurstSource, usize, usize, usize)> = None;
         let mut trunk_len: u32 = 0;
@@ -425,6 +500,22 @@ where
                 }
                 verify_buf.extend_from_slice(&ng);
                 is_copy_draft = true;
+            }
+        }
+
+        // Zero-GPU-cost deterministic DSML tool-call Trie draft (KL = 0, lossless verify!)
+        if !is_copy_draft {
+            if let Some(ref dd) = params.dsml_drafter {
+                let td = dd.draft(hist_prefix, cur_tok, &dsml_tracker, EOS_TOKEN_ID, 11usize.min(remaining - 1));
+                if td.len() >= 2 {
+                    if n_new_mh > 0 {
+                        eng.flush_mtp_kv(n_new_mh, mh_base_pos);
+                        n_new_mh = 0;
+                    }
+                    verify_buf.extend_from_slice(&td);
+                    is_dsml_draft = true;
+                    is_copy_draft = true;
+                }
             }
         }
 
@@ -617,7 +708,8 @@ where
             let next_after_alt = eng.argmax_slot(trunk_len + a_idx as u32);
 
             let mut stop = false;
-            for &t in &[alt_tok, next_after_alt] {
+            let mut force_close_think = false;
+            for (ti, &t) in [alt_tok, next_after_alt].iter().enumerate() {
                 if stats.generated_tokens >= params.max_tokens {
                     stop = true;
                     break;
@@ -625,31 +717,57 @@ where
                 generated.push(t);
                 history.push(t);
                 stats.generated_tokens += 1;
-                if t == EOS_TOKEN_ID || !on_token(t) {
+                let act = observe_tok(t, &mut loop_guard, &mut dsml_tracker);
+                if t == EOS_TOKEN_ID || !on_token(t) || act == LoopAction::ForceStop {
                     stop = true;
                     break;
                 }
+                if act == LoopAction::ForceCloseThink && stats.generated_tokens < params.max_tokens {
+                    // If alt_tok triggered, cur_pos+1 already holds alt_tok; if next_after_alt triggered, feed it first.
+                    if ti == 0 {
+                        cur_pos += 2;
+                        mh_base_pos = cur_pos - 2;
+                        n_new_mh = 2;
+                    } else {
+                        eng.flush_mtp_kv(2, cur_pos);
+                        let _ = eng.forward(&[next_after_alt], cur_pos + 2, false, false, true, 0, 0, 0, 0);
+                        cur_pos += 3;
+                        mh_base_pos = cur_pos;
+                        n_new_mh = 0;
+                    }
+                    cur_tok = THINK_END_TOKEN_ID;
+                    generated.push(cur_tok);
+                    history.push(cur_tok);
+                    stats.generated_tokens += 1;
+                    if !on_token(cur_tok) {
+                        stop = true;
+                    }
+                    force_close_think = true;
+                    break;
+                }
             }
-            mh_base_pos = cur_pos;
-            n_new_mh = 2;
-            cur_pos += 2;
-            cur_tok = next_after_alt;
-            ema_acc = 0.75 * ema_acc + 0.25 * 2.0;
+            if !force_close_think {
+                mh_base_pos = cur_pos;
+                n_new_mh = 2;
+                cur_pos += 2;
+                cur_tok = next_after_alt;
+                ema_acc = 0.75 * ema_acc + 0.25 * 2.0;
+            }
             if stop {
                 break;
             }
             continue;
         }
 
-        if (is_copy_draft || normal_lk_meta.is_some()) && accepted > 0 {
+        if is_dsml_draft && accepted > 0 {
+            stats.dsml_trie_hits += accepted as u32;
+        } else if (is_copy_draft || normal_lk_meta.is_some()) && accepted > 0 {
             stats.ngram_hits += accepted as u32;
-        }
-        let new_pos = cur_pos + 1 + accepted as u32;
-        if accepted < k_trunk - 1 {
-            eng.rollback_r2_tail(accepted as u32, (new_pos & 1) == 1);
         }
 
         let mut stop = false;
+        let mut emitted_acc = 0usize;
+        let mut forced_close_mid = false;
         for &t in &verify_buf[1..=accepted] {
             if stats.generated_tokens >= params.max_tokens {
                 stop = true;
@@ -658,22 +776,69 @@ where
             generated.push(t);
             history.push(t);
             stats.generated_tokens += 1;
-            if t == EOS_TOKEN_ID || !on_token(t) {
+            emitted_acc += 1;
+            let act = observe_tok(t, &mut loop_guard, &mut dsml_tracker);
+            if t == EOS_TOKEN_ID || !on_token(t) || act == LoopAction::ForceStop {
                 stop = true;
                 break;
             }
+            if act == LoopAction::ForceCloseThink && stats.generated_tokens < params.max_tokens {
+                forced_close_mid = true;
+                break;
+            }
         }
+
+        let effective_acc = if forced_close_mid { emitted_acc } else { accepted };
+        let new_pos = cur_pos + 1 + effective_acc as u32;
+        if effective_acc < k_trunk - 1 {
+            eng.rollback_r2_tail(effective_acc as u32, (new_pos & 1) == 1);
+        }
+
+        if forced_close_mid {
+            mh_base_pos = cur_pos;
+            n_new_mh = 1 + effective_acc as u32;
+            cur_pos = new_pos;
+            cur_tok = THINK_END_TOKEN_ID;
+            generated.push(cur_tok);
+            history.push(cur_tok);
+            stats.generated_tokens += 1;
+            if !on_token(cur_tok) {
+                break;
+            }
+            continue;
+        }
+
+        let mut forced_close_bonus = false;
         if !stop && stats.generated_tokens < params.max_tokens {
             generated.push(bonus_tok);
             history.push(bonus_tok);
             stats.generated_tokens += 1;
-            if bonus_tok == EOS_TOKEN_ID || !on_token(bonus_tok) {
+            let act = observe_tok(bonus_tok, &mut loop_guard, &mut dsml_tracker);
+            if bonus_tok == EOS_TOKEN_ID || !on_token(bonus_tok) || act == LoopAction::ForceStop {
                 stop = true;
+            } else if act == LoopAction::ForceCloseThink && stats.generated_tokens < params.max_tokens {
+                forced_close_bonus = true;
             }
         }
 
+        if forced_close_bonus {
+            eng.flush_mtp_kv(1 + effective_acc as u32, cur_pos);
+            let _ = eng.forward(&[bonus_tok], new_pos, false, false, true, 0, 0, 0, 0);
+            cur_pos = new_pos + 1;
+            mh_base_pos = cur_pos;
+            n_new_mh = 0;
+            cur_tok = THINK_END_TOKEN_ID;
+            generated.push(cur_tok);
+            history.push(cur_tok);
+            stats.generated_tokens += 1;
+            if !on_token(cur_tok) {
+                break;
+            }
+            continue;
+        }
+
         mh_base_pos = cur_pos;
-        n_new_mh = 1 + accepted as u32;
+        n_new_mh = 1 + effective_acc as u32;
         cur_pos = new_pos;
         cur_tok = bonus_tok;
         if !is_copy_draft {
@@ -685,7 +850,10 @@ where
         }
     }
 
+    stats.think_loop_broken = loop_guard.think_loop_triggered;
+    stats.tail_loop_broken = loop_guard.tail_loop_triggered;
     eng.set_gpu_sampler(0.0, 0.0, 0);
+    eng.set_unbound_alpha(0.0);
     stats.decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
     (generated, stats)
 }

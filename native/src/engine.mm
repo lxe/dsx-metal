@@ -41,6 +41,7 @@ struct AttnParams {
 };
 struct EngramParams { uint32_t M, D, hc; float eps, clamp_val; };
 struct CompR2Params { uint32_t M, D, start_pos; float eps; };
+struct UnboundParams { uint32_t M, D, hc, k; float alpha; };
 struct IndexerParams {
     uint32_t M, H, D, comp_len, ratio, topk;
     uint32_t start_pos, offset, is_prefill, use_cand;
@@ -112,6 +113,9 @@ struct LayerWeights {
     id<MTLBuffer> exp_w1 = nil, exp_s1 = nil;
     id<MTLBuffer> exp_w3 = nil, exp_s3 = nil;
     id<MTLBuffer> exp_w2 = nil, exp_s2 = nil;
+    id<MTLBuffer> unbound_u = nil; // [unbound_k, 5120] F32 orthonormal rows
+    uint32_t unbound_k = 0u;
+    float unbound_scale = 0.0f;
 };
 
 struct LayerKVCache {
@@ -128,6 +132,7 @@ struct KVSnapshot {
     std::vector<uint16_t> mtp_win_kv;
     bool has_mtp_kv = false;
     bool pinned = false;
+    bool unbound_active = false;
     float r2_kv_st[3][512]{};
     float r2_sc_st[3][512]{};
     id<MTLBuffer> comp_kv[4] = {nil, nil, nil, nil};
@@ -440,6 +445,8 @@ public:
     bool head_is_qh4 = false;
     bool has_mtp = false;
     bool mtp_main_x_ready = false;
+    bool unbound_loaded = false;
+    float unbound_alpha = 0.0f;
 
     MetalCtx mtl;
     SafetensorsRepo repo;
@@ -1970,10 +1977,12 @@ public:
                 mtl.barrier(enc);
                 sync_stage(last_profile.moe_routed_ms);
 
+                const bool do_unbound = (unbound_alpha > 0.0f) && (L.unbound_u != nil) && (L.unbound_k > 0u);
                 bool fuse_next = (i + 1 < num_layers_loaded)
                               && (layers[i + 1].engram_slot < 0)
                               && !(i + 1 == 20 && do_ced_skip)
-                              && !(has_mtp && (i + 1 == 37 || i + 1 == 38 || i + 1 == 39));
+                              && !(has_mtp && (i + 1 == 37 || i + 1 == 38 || i + 1 == 39))
+                              && !do_unbound;
                 if (dbg && i <= 3) {
                     char tb[64];
                     std::snprintf(tb, sizeof(tb), "L%d.sh_out", i);  dbg_bf16(tb, b_sh_out, size_t(cur_M) * 5120);
@@ -2024,6 +2033,15 @@ public:
                         mtl.disp_th(enc, MTLSizeMake(5120, cur_M, 1), MTLSizeMake(256, 1, 1));
                     }
                     mtl.barrier(enc);
+                    if (do_unbound) {
+                        UnboundParams UP{cur_M, 5120u, 4u, L.unbound_k, unbound_alpha * L.unbound_scale};
+                        mtl.set_pso(enc, PSO_unbound_project_hc);
+                        mtl.set_buf(enc, nxt_h, 0, 0);
+                        mtl.set_buf(enc, L.unbound_u, 0, 1);
+                        mtl.set_bytes(enc, &UP, sizeof(UP), 2);
+                        mtl.disp_tg(enc, MTLSizeMake(4u, cur_M, 1u), MTLSizeMake(256u, 1u, 1u));
+                        mtl.barrier(enc);
+                    }
                     pre_already_ready = false;
                 }
                 std::swap(cur_h, nxt_h);
@@ -2679,6 +2697,7 @@ public:
                             [kv_caches[i].win_kv contents], 256u * 512u * 2u);
             }
             snap.has_mtp_kv = (has_mtp && mtp_seeded);
+            snap.unbound_active = (unbound_loaded && unbound_alpha > 0.0f);
             if (snap.has_mtp_kv) {
                 snap.mtp_win_kv.resize(3u * 128u * 512u);
                 for (int s = 0; s < 3; ++s) {
@@ -2741,7 +2760,9 @@ public:
     uint32_t restore_best_prefix(const int32_t* prompt_ids, uint32_t len, bool* out_mtp_seeded) {
         if (out_mtp_seeded) *out_mtp_seeded = false;
         int best_idx = -1; uint32_t best_len = 0;
+        const bool want_unbound = (unbound_loaded && unbound_alpha > 0.0f);
         for (int idx = 0; idx < int(kv_snapshots.size()); ++idx) {
+            if (kv_snapshots[idx].unbound_active != want_unbound) continue;
             uint32_t L = uint32_t(kv_snapshots[idx].tokens.size());
             if (L == 0 || L >= len || L <= best_len) continue;
             if (std::memcmp(kv_snapshots[idx].tokens.data(), prompt_ids, L * sizeof(int32_t)) != 0) continue;
@@ -3089,6 +3110,34 @@ int dsx_encode_image(DsxEngine* eng, const uint16_t* patches_bf16_pad608,
 void dsx_set_chunk_vision(DsxEngine* eng, const int32_t* override_idx, const uint8_t* img_mask,
                           const uint16_t* chunk_embeds_bf16, uint32_t n_img_rows, uint32_t M) {
     if (eng) eng->impl.set_chunk_vision(override_idx, img_mask, chunk_embeds_bf16, n_img_rows, M);
+}
+
+int dsx_set_unbound_layer(DsxEngine* eng, int32_t layer_id, const float* u_f32, uint32_t k, float scale) {
+    if (!eng || !u_f32 || k == 0u || k > 8u) return -1;
+    auto& impl = eng->impl;
+    if (layer_id < 0 || layer_id >= impl.num_layers_loaded) return -1;
+    @autoreleasepool {
+        const size_t bytes = size_t(k) * 5120u * sizeof(float);
+        id<MTLBuffer> stg = impl.mtl.alloc_staging(bytes);
+        std::memcpy([stg contents], u_f32, bytes);
+        id<MTLBuffer> dev = impl.mtl.upload_private_ro(stg, bytes);
+        impl.mtl.pin_allocation(dev);
+        auto& L = impl.layers[size_t(layer_id)];
+        L.unbound_u = dev;
+        L.unbound_k = k;
+        L.unbound_scale = scale;
+        impl.unbound_loaded = true;
+    }
+    return 0;
+}
+
+void dsx_set_unbound_alpha(DsxEngine* eng, float alpha) {
+    if (!eng) return;
+    eng->impl.unbound_alpha = (alpha > 0.0f) ? alpha : 0.0f;
+}
+
+bool dsx_has_unbound(const DsxEngine* eng) {
+    return eng ? eng->impl.unbound_loaded : false;
 }
 
 } // extern "C"
