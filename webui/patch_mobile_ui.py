@@ -24,7 +24,9 @@ def patch_file(rel: str, replacements: list[tuple[str, str]]) -> None:
     print(f"patched {rel}")
 
 
-# 1. ChatFormActions.svelte: shrinkable model-controls slot, non-shrinking + / Send buttons
+# 1. ChatFormActions.svelte: shrinkable model-controls slot, non-shrinking + / Send / gauge buttons
+#    NOTE: In desktop single-row (`inline = true`), do NOT put `flex-1` on the model controls wrapper
+#    (otherwise it splits 50/50 with the flex-1 textarea and clips long model names on the left).
 patch_file(
     "src/lib/components/app/chat/ChatForm/ChatFormActions/ChatFormActions.svelte",
     [
@@ -38,11 +40,15 @@ patch_file(
         ),
         (
             'class="flex items-center gap-0.5 md:gap-1.5"',
-            'class="flex min-w-0 flex-1 items-center justify-end gap-0.5 overflow-hidden md:gap-1.5"',
+            "class={['flex min-w-0 items-center justify-end gap-0.5 overflow-hidden md:gap-1.5', inline ? 'shrink max-w-[68%]' : 'flex-1']}",
+        ),
+        (
+            "<ChatFormContextGauge />",
+            '<div class="shrink-0"><ChatFormContextGauge /></div>',
         ),
         (
             '<!-- the model selector and its reasoning trigger -->\n\t\t\t\t<div class="flex items-center gap-0">',
-            '<!-- the model selector and its reasoning trigger -->\n\t\t\t\t<div class="flex min-w-0 max-w-full flex-1 items-center justify-end gap-0.5 overflow-hidden">',
+            "<!-- the model selector and its reasoning trigger -->\n\t\t\t\t<div class={['flex min-w-0 max-w-full items-center gap-0.5 overflow-hidden', !inline && 'flex-1 justify-end']}>",
         ),
     ],
 )
@@ -171,6 +177,74 @@ patch_file(
         (
             '\t\tstyle="max-width: min(calc(100vw-4rem), 32rem)"',
             '\t\tstyle="flex: 0 1 auto; min-width: 0; max-width: 100%;"',
+        ),
+    ],
+)
+
+# 4b. ModelsSelectorDropdown.svelte: fix broken upstream max-w-[min(calc(...)] CSS & add middle-ellipsis shrinking on desktop
+patch_file(
+    "src/lib/components/app/models/ModelsSelector/ModelsSelectorDropdown.svelte",
+    [
+        (
+            """\tfunction handleManageModels() {""",
+            """\tfunction splitMiddleName(raw: string): { head: string; tail: string } | null {
+\t\tif (raw.length <= 14) return null;
+\t\tconst dash = raw.lastIndexOf('-');
+\t\tif (dash >= 4 && raw.length - dash - 1 >= 3 && raw.length - dash - 1 <= 11) {
+\t\t\treturn { head: raw.slice(0, dash + 1), tail: raw.slice(dash + 1) };
+\t\t}
+\t\tconst tailLen = Math.min(7, Math.floor(raw.length / 2));
+\t\treturn { head: raw.slice(0, raw.length - tailLen), tail: raw.slice(raw.length - tailLen) };
+\t}
+
+\tfunction handleManageModels() {""",
+        ),
+        (
+            """{#snippet selectorTriggerInner()}
+\t<span class="{MODEL_TRIGGER_CONTENT_CLASS} flex min-w-0 items-center gap-0.5">
+\t\t{#if selectedOption}
+\t\t\t<ModelId
+\t\t\t\tclass="min-w-0 overflow-hidden"
+\t\t\t\tdraftSidecars={showTriggerBadges ? selectedOption.draftSidecars : []}
+\t\t\t\thideOrgName={!showOrgName || isDefaultOrgModel(selectedOption.model)}
+\t\t\t\thideQuantization={!showTriggerBadges}
+\t\t\t\thideTags
+\t\t\t\tmodelId={selectedOption.model}
+\t\t\t\tshowDraftQuant
+\t\t\t/>
+\t\t{:else}
+\t\t\t<span class="min-w-0 font-medium">Select model</span>
+\t\t{/if}
+\t</span>""",
+            """{#snippet selectorTriggerInner()}
+\t<span class="{MODEL_TRIGGER_CONTENT_CLASS} flex min-w-0 max-w-full items-center gap-1.5 overflow-hidden">
+\t\t{#if selectedOption}
+\t\t\t{@const parsed = ModelsService.parseModelId(selectedOption.model)}
+\t\t\t{@const displayName = parsed.modelName ?? selectedOption.model}
+\t\t\t{@const mid = splitMiddleName(displayName)}
+\t\t\t{#if mid}
+\t\t\t\t<span
+\t\t\t\t\tclass="inline-flex min-w-0 flex-1 items-baseline overflow-hidden whitespace-nowrap font-medium"
+\t\t\t\t\ttitle={selectedOption.model}
+\t\t\t\t>
+\t\t\t\t\t<span class="min-w-0 truncate">{mid.head}</span><span class="shrink-0">{mid.tail}</span>
+\t\t\t\t</span>
+\t\t\t{:else}
+\t\t\t\t<span class="min-w-0 truncate font-medium" title={selectedOption.model}>{displayName}</span>
+\t\t\t{/if}
+\t\t\t{#if parsed.params}
+\t\t\t\t<span class="shrink-0 rounded-full border border-border/70 px-1.5 py-0.25 text-[11px] leading-tight text-muted-foreground">
+\t\t\t\t\t{parsed.params}
+\t\t\t\t</span>
+\t\t\t{/if}
+\t\t{:else}
+\t\t\t<span class="min-w-0 font-medium">Select model</span>
+\t\t{/if}
+\t</span>""",
+        ),
+        (
+            "\t\t\t\t\t\t'max-w-[min(calc(100vw-4rem) md:max-w-[min(calc(100cqw-9rem),25rem)]'",
+            "\t\t\t\t\t\t'min-w-0 max-w-full shrink overflow-hidden'",
         ),
     ],
 )
